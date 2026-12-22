@@ -113,6 +113,23 @@ await step('adds a pasted list, looks up an ISBN, and skips what is there', asyn
   await search.fill('middlemarch');
   await page.getByText('Not in your library').waitFor();
 });
+await step('sorts by title, author last name and date added, and remembers it', async () => {
+  await search.fill('');
+  const sort = page.getByLabel('Sort by');
+  const titles = () => page.locator('main .book .title').allTextContents();
+  const byTitle = await titles();
+  await shot('14-sort');
+  await sort.selectOption('author');
+  assert.match((await titles())[0], /Piranesi/);
+  await sort.selectOption('added');
+  assert.match((await titles())[0], /Piranesi/);
+  await page.reload();
+  await page.locator('main .book').first().waitFor();
+  assert.equal(await sort.inputValue(), 'added');
+  await fits('sort');
+  await sort.selectOption('title');
+  assert.deepEqual(await titles(), byTitle);
+});
 await step('edits, removes and restores a book', async () => {
   await search.fill('dune');
   await page.locator('main .book').click();
@@ -186,12 +203,12 @@ await step('imports an Excel file with a heading, an owned column and a second s
 /** A small metadata.db with the tables of Calibre that the app reads. */
 const calibre = async (books) => {
   const db = new (await initSqlJs()).Database();
-  db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT);
+  db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP);
     CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
     CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);`);
   books.forEach(([title, author], i) => {
-    db.run('INSERT INTO books VALUES (?, ?, ?, ?)', [i, title, '2001-01-01 00:00:00+00:00', `uuid-${i}`]);
+    db.run('INSERT INTO books VALUES (?, ?, ?, ?, ?)', [i, title, '2001-01-01 00:00:00+00:00', `uuid-${i}`, '2020-01-01 00:00:00+00:00']);
     db.run('INSERT INTO authors VALUES (?, ?)', [i, author]);
     db.run('INSERT INTO books_authors_link VALUES (?, ?, ?)', [i, i, i]);
   });

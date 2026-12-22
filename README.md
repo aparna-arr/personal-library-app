@@ -13,6 +13,7 @@ It is an Android app. The same code also runs as a web app in a browser. There i
 
 **Add books**
 
+- Sort the list by title, author last name or date added.
 - Import a Goodreads or StoryGraph export, a CSV file, an Excel file (.xlsx) or a text list.
 - Import a Calibre library by choosing its `metadata.db` file, or a CSV catalog made by Calibre. Choose the newest copy again later to add new books and take over changes.
 - Search for a title or author and pick from the suggestions.

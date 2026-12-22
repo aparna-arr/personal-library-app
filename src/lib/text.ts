@@ -20,6 +20,18 @@ const ARTICLES = new Set(['a', 'an', 'the']);
 export const withoutArticle = (tokens: string[]) =>
   tokens.length > 1 && ARTICLES.has(tokens[0]!) ? tokens.slice(1) : tokens;
 
+/** Reads dates that start with the year, as book apps write them. Others could be day or month first, so they are left out. */
+export function toTimestamp(s: string | undefined): string | undefined {
+  const [, year, month, day, time] = s?.trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](.+))?$/) ?? [];
+  if (!year || Number(year) < 1900) return undefined;
+  const date = `${year}-${month!.padStart(2, '0')}-${day!.padStart(2, '0')}`;
+  for (const candidate of time ? [`${date}T${time}`, date] : [date]) {
+    const t = new Date(candidate);
+    if (!Number.isNaN(t.getTime())) return t.toISOString();
+  }
+  return undefined;
+}
+
 /** How many typing mistakes to forgive in a word of this length. */
 export const typosAllowed = (length: number) => (length >= 8 ? 2 : length >= 4 ? 1 : 0);
 

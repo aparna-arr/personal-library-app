@@ -112,6 +112,9 @@ form.row > .primary { flex: none; }
 .segments { display: flex; background: color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 12px; padding: 4px; }
 .segments button { flex: 1; min-height: 44px; padding: 0 8px; border-radius: 9px; color: var(--soft); font-size: 16px; }
 .segments button[aria-pressed='true'] { background: var(--panel); color: var(--ink); font-weight: 650; box-shadow: 0 1px 3px #0003; }
+.sort { display: flex; align-items: center; gap: 4px; color: var(--soft); font-size: 15px; }
+.sort select { field-sizing: content; min-height: 44px; padding: 0 4px; background: transparent; border: 0; color: var(--ink); font-weight: 600; }
+.sort option { background: var(--panel); }
 .hint { color: var(--soft); }
 .error { color: var(--red); }
 .good { color: var(--green); font-weight: 600; }

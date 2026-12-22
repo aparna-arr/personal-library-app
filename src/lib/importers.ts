@@ -1,6 +1,6 @@
 import { booksFromCalibreCatalog, booksFromCalibreDb, isCalibreCatalog } from './calibre';
 import Papa from 'papaparse';
-import { toIsbn13, words } from './text';
+import { toIsbn13, toTimestamp, words } from './text';
 import type { NewBook, Status } from './types';
 
 export type Source = 'goodreads' | 'storygraph' | 'library' | 'calibre' | 'table' | 'text';
@@ -27,6 +27,7 @@ const NAMES = {
   author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'creator', 'creators', 'author s name'],
   isbn: ['isbn13', 'isbn 13', 'isbn', 'isbn uid', 'isbn10', 'isbn 10', 'ean', 'ean isbn13'],
   year: ['original publication year', 'year published', 'year', 'publication year', 'published', 'first published'],
+  added: ['date added', 'added', 'added on', 'date acquired', 'date bought', 'purchase date'],
   firstName: ['author first name', 'author first', 'first name', 'author given name'],
   lastName: ['author last name', 'author last', 'last name', 'surname', 'author surname'],
   owned: ['owned', 'own', 'own it', 'i own it', 'do i own it', 'have', 'have it', 'in library', 'in my library'],
@@ -61,10 +62,11 @@ export function tidyAuthor(author: string): string {
   return twoAuthors ? s : `${given} ${last}`;
 }
 
-function readRows(rows: Table, columns: { title: number[]; author: number[]; isbn: number[]; year: number[] }, plain = false) {
+function readRows(rows: Table, columns: { title: number[]; author: number[]; isbn: number[]; year: number[]; added: number[] }, plain = false) {
   return rows.map((row) => {
     const author = first(row, columns.author);
     const isbn = columns.isbn.map((c) => toIsbn13(row[c])).find(Boolean);
+    const addedAt = toTimestamp(first(row, columns.added));
     return {
       row,
       book: {
@@ -72,6 +74,7 @@ function readRows(rows: Table, columns: { title: number[]; author: number[]; isb
         author: plain ? author.replace(/\s+/g, ' ') : tidyAuthor(author),
         ...(isbn && { isbn }),
         ...(toYear(first(row, columns.year)) !== undefined && { year: toYear(first(row, columns.year)) }),
+        ...(addedAt && { addedAt }),
       },
     };
   });
@@ -139,6 +142,7 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
     author: findColumns(header, NAMES.author),
     isbn: findColumns(header, NAMES.isbn),
     year: findColumns(header, NAMES.year),
+    added: findColumns(header, NAMES.added),
   };
   const at = (name: string) => keys.indexOf(name);
 
@@ -313,11 +317,11 @@ export async function draftFromFile(file: File): Promise<ImportDraft> {
 }
 
 /** A copy of the library that this app, Excel and other book apps can read. */
-export function toCsv(books: { title: string; author: string; isbn?: string; year?: number; status: Status }[]): string {
+export function toCsv(books: { title: string; author: string; isbn?: string; year?: number; status: Status; addedAt?: string }[]): string {
   return Papa.unparse(
     {
-      fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status'],
-      data: books.map((b) => [b.title, b.author, b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read']),
+      fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added'],
+      data: books.map((b) => [b.title, b.author, b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '']),
     },
     { escapeFormulae: true },
   );

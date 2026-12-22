@@ -4,9 +4,10 @@ import initSqlJs from 'sql.js';
 import { booksFromCalibreDb } from '../src/lib/calibre';
 import { decodeText, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
 import { bestPhotoMatches, photoScore, sameBook, SURE } from '../src/lib/match';
+import { authorKey, sortBooks } from '../src/lib/sort';
 import { LibraryIndex } from '../src/lib/search';
 import { LibraryStore, planAdd } from '../src/lib/store';
-import { distance, toIsbn13 } from '../src/lib/text';
+import { distance, toIsbn13, toTimestamp } from '../src/lib/text';
 import type { Book } from '../src/lib/types';
 
 const book = (title: string, author = '', extra: Partial<Book> = {}): Book => ({
@@ -126,7 +127,7 @@ Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
     const draft = draftFromTable(parseCsv(csv));
     expect(draft.source).toBe('storygraph');
     expect(draft.groups.map((g) => [g.name, g.status])).toEqual([['Marked as owned', 'owned'], ['Want to read', 'wanted']]);
-    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983' });
+    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', addedAt: '2024-01-01T00:00:00.000Z', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983' });
   });
   it('reads spreadsheets with and without a heading row', () => {
     const named = draftFromTable([['Writer', 'Book Title'], ['Le Guin, Ursula K.', 'The Dispossessed'], ['x', '']]);
@@ -179,7 +180,7 @@ Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
     const draft = draftFromTable(parseCsv(toCsv(books)));
     expect(draft.source).toBe('library');
     expect(draft.groups.map((g) => [g.status, g.books[0]!.title])).toEqual([['owned', 'Good Omens'], ['wanted', 'Emma']]);
-    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983', year: 1990 });
+    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', addedAt: '2026-01-01T00:00:00.000Z', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983', year: 1990 });
   });
 });
 
@@ -227,16 +228,16 @@ describe('Calibre', () => {
   });
   it('reads metadata.db', async () => {
     const db = new (await initSqlJs()).Database();
-    db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT);
+    db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP);
       CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
       CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
       CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
-      INSERT INTO books VALUES (1, 'Good Omens', '1990-05-01 00:00:00+00:00', 'u2'), (2, 'Loose', '0101-01-01 00:00:00+00:00', 'u9');
+      INSERT INTO books VALUES (1, 'Good Omens', '1990-05-01 00:00:00+00:00', 'u2', '2020-01-02 10:11:12.123456+00:00'), (2, 'Loose', '0101-01-01 00:00:00+00:00', 'u9', NULL);
       INSERT INTO authors VALUES (1, 'Terry Pratchett'), (2, 'Gaiman| Neil');
       INSERT INTO books_authors_link VALUES (1, 1, 2), (2, 1, 1);
       INSERT INTO identifiers VALUES (1, 1, 'goodreads', '12067'), (2, 1, 'isbn', '9780060853983');`);
     const books = booksFromCalibreDb(db);
-    expect(books[0]).toMatchObject({ title: 'Good Omens', author: 'Neil Gaiman, Terry Pratchett', isbn: '9780060853983', year: 1990, calibre: { id: 'u2' } });
+    expect(books[0]).toMatchObject({ title: 'Good Omens', author: 'Neil Gaiman, Terry Pratchett', isbn: '9780060853983', year: 1990, addedAt: '2020-01-02T10:11:12.123Z', calibre: { id: 'u2' } });
     expect(books[1]).toMatchObject({ title: 'Loose', author: '' });
   });
   it('changes nothing when the same library is imported again', () => {
@@ -266,5 +267,40 @@ describe('Calibre', () => {
     expect(counts(plan)).toEqual([1, 1, 0, 1]);
     expect(plan.linked[0]!.title).toBe('Dune (Dune, #1)');
     expect(counts(planAdd(apply(library, plan), read(CATALOG)))).toEqual([0, 0, 0, 0]);
+  });
+});
+
+describe('sorting', () => {
+  it('files authors by last name', () => {
+    expect(['Ursula K. Le Guin', 'Simone de Beauvoir', 'Kurt Vonnegut Jr.', 'Neil Gaiman, Terry Pratchett', 'John le Carré', 'Homer', ''].map(authorKey)).toEqual([
+      'le guin ursula k', 'beauvoir simone de', 'vonnegut kurt', 'gaiman neil', 'le carre john', 'homer', '',
+    ]);
+  });
+  const list = [
+    book('The Zoo', 'Amy Adams', { addedAt: '2026-01-03T00:00:00.000Z' }),
+    book('Beowulf', '', { addedAt: '2026-01-02T00:00:00.000Z' }),
+    book('Apple', 'Bob Young', { addedAt: '2026-01-01T00:00:00.000Z' }),
+    book('Aardvark', 'Bob Young', { addedAt: '2026-01-01T00:00:00.000Z' }),
+  ];
+  const titles = (by: 'title' | 'author' | 'added') => sortBooks(list, by).map((b) => b.title);
+  it('sorts by title, author and newest', () => {
+    expect(titles('title')).toEqual(['Aardvark', 'Apple', 'Beowulf', 'The Zoo']);
+    expect(titles('author')).toEqual(['The Zoo', 'Aardvark', 'Apple', 'Beowulf']);
+    expect(titles('added')).toEqual(['The Zoo', 'Beowulf', 'Aardvark', 'Apple']);
+  });
+  it('reads only dates it can be sure of', () => {
+    expect(toTimestamp('2023/5/14')).toBe('2023-05-14T00:00:00.000Z');
+    expect(toTimestamp('05/06/2023')).toBeUndefined();
+    expect(toTimestamp('0101-01-01')).toBeUndefined();
+    expect(toTimestamp('2023/13/45')).toBeUndefined();
+  });
+  it('keeps the dates of an import and of a backup, and fills them in later', () => {
+    const rows = [['Title', 'Author', 'Exclusive Shelf', 'Date Added'], ['Dune', 'Frank Herbert', 'read', '2019/03/04']];
+    const incoming = draftFromTable(rows).groups[0]!.books.map((b) => ({ ...b, status: 'owned' as const }));
+    const [dune] = planAdd([], incoming).added;
+    expect(dune!.addedAt).toBe('2019-03-04T00:00:00.000Z');
+    expect(draftFromTable(parseCsv(toCsv([dune!]))).groups[0]!.books[0]!.addedAt).toBe(dune!.addedAt);
+    const later = planAdd([book('Dune', 'Frank Herbert', { addedAt: '2026-12-22T00:00:00.000Z' })], incoming);
+    expect([later.added.length, later.linked[0]!.addedAt]).toEqual([0, dune!.addedAt]);
   });
 });

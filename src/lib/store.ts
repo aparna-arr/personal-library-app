@@ -12,7 +12,7 @@ export interface AddResult {
   promoted: Book[];
   /** Books whose details changed in Calibre since the last import. */
   updated: Book[];
-  /** Books now known to be the same as one in Calibre. Nothing the person sees has changed. */
+  /** Books that only gained background details: their link to Calibre, or an earlier date added. */
   linked: Book[];
   skipped: number;
 }
@@ -47,7 +47,7 @@ export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
   for (const item of incoming) {
     const match = (item.calibre && inCalibre.get(item.calibre.id)) ?? finder.find(item);
     if (!match) {
-      const book: Book = { ...item, id: crypto.randomUUID(), addedAt: now };
+      const book: Book = { ...item, id: crypto.randomUUID(), addedAt: item.addedAt ?? now };
       finder.add(book);
       added.set(book.id, book);
       continue;
@@ -73,6 +73,11 @@ export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
         book = update.book;
         kind ??= 'linked';
       }
+    }
+    // An earlier import may not have known when the book was added.
+    if (item.addedAt && item.addedAt < book.addedAt && item.status === book.status) {
+      book = { ...book, addedAt: item.addedAt };
+      kind ??= 'linked';
     }
     if (book.status === 'wanted' && item.status === 'owned') {
       book = {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { LibraryIndex } from '../lib/search';
+import { sortBooks, SORTS, type SortBy } from '../lib/sort';
 import type { AddResult, LibraryStore } from '../lib/store';
 import type { Book, NewBook, Status } from '../lib/types';
 import { AddSheet, type AddMode } from './AddSheet';
@@ -20,11 +21,18 @@ interface Toast {
 }
 
 const PAGE = 120;
+const SORT_KEY = 'sort-by';
+
+function savedSort(): SortBy {
+  const saved = localStorage.getItem(SORT_KEY);
+  return saved && Object.hasOwn(SORTS, saved) ? (saved as SortBy) : 'title';
+}
 
 export function App({ store }: { store: LibraryStore }) {
   const [books, setBooks] = useState<Book[]>();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Status>('owned');
+  const [sortBy, setSortBy] = useState<SortBy>(savedSort);
   const [open, setOpen] = useState<Open>();
   const [toast, setToast] = useState<Toast>();
   const [shown, setShown] = useState(PAGE);
@@ -41,9 +49,11 @@ export function App({ store }: { store: LibraryStore }) {
   const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
   const searching = query.trim().length > 0;
   const results = useMemo(() => index.search(query), [index, query]);
-  const visible = searching ? results : results.filter((b) => b.status === filter);
+  const sorted = useMemo(() => sortBooks(books ?? [], sortBy), [books, sortBy]);
+  // Search results stay in order of how well they match.
+  const visible = searching ? results : sorted.filter((b) => b.status === filter);
   const count = (s: Status) => index.all.filter((b) => b.status === s).length;
-  useEffect(() => setShown(PAGE), [query, filter]);
+  useEffect(() => setShown(PAGE), [query, filter, sortBy]);
 
   const add = async (incoming: NewBook[]): Promise<AddResult> => {
     const before = new Map((books ?? []).map((b) => [b.id, b]));
@@ -162,6 +172,21 @@ export function App({ store }: { store: LibraryStore }) {
                   Want to read <span>{count('wanted').toLocaleString()}</span>
                 </button>
               </div>
+            )}
+            {!searching && visible.length > 1 && (
+              <label class="sort">
+                Sort by
+                <select
+                  value={sortBy}
+                  onChange={(e) => {
+                    const next = e.currentTarget.value as SortBy;
+                    setSortBy(next);
+                    localStorage.setItem(SORT_KEY, next);
+                  }}
+                >
+                  {Object.entries(SORTS).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                </select>
+              </label>
             )}
             {visible.length > 0 && (
               <ul class="books">
