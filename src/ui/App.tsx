@@ -52,18 +52,21 @@ export function App({ store }: { store: LibraryStore }) {
     void navigator.storage?.persist?.();
     await reload();
     const changed = result.added.length + result.promoted.length;
+    const updated = result.updated.length;
     setToast({
       text: changed
         ? incoming.length === 1
           ? `Added ${incoming[0]!.title}`
-          : `Added ${plural(changed, 'book')}${result.skipped ? `. ${result.skipped.toLocaleString()} already in your library` : ''}`
-        : incoming.length === 1
+          : `Added ${plural(changed, 'book')}${updated ? `, updated ${updated.toLocaleString()}` : ''}${result.skipped ? `. ${result.skipped.toLocaleString()} already in your library` : ''}`
+        : updated
+          ? `Updated ${plural(updated, 'book')}`
+          : incoming.length === 1
           ? 'That book is already in your library'
           : 'All of these are already in your library',
-      ...(changed && {
+      ...((changed || updated) && {
         undo: async () => {
           await store.remove(result.added.map((b) => b.id));
-          await store.put(result.promoted.map((b) => before.get(b.id)!).filter(Boolean));
+          await store.put([...result.promoted, ...result.updated, ...result.linked].map((b) => before.get(b.id)!).filter(Boolean));
           await reload();
         },
       }),
@@ -262,7 +265,7 @@ export function AddChoices({ onPick }: { onPick: (mode: AddMode) => void }) {
   const choices: [AddMode, Parameters<typeof Icon>[0]['name'], string, string][] = [
     ['title', 'search', 'Search for a book', 'Type a title or author and pick from the suggestions'],
     ['shelf', 'shelf', 'Photograph a shelf', 'Adds every spine it can read'],
-    ['file', 'file', 'Import a file', 'Goodreads, StoryGraph, CSV or Excel'],
+    ['file', 'file', 'Import a file', 'Goodreads, StoryGraph, Calibre, CSV or Excel'],
     ['text', 'list', 'Paste a list', 'One book on each line'],
   ];
   return (

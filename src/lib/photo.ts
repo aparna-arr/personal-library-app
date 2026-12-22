@@ -12,9 +12,11 @@ prepareZXingModule({ overrides: { locateFile: (path: string, prefix: string) => 
 export interface Photo {
   canvas: HTMLCanvasElement;
   pixels: Pixels;
+  /** The original picture, for details that are lost at the working size. */
+  file: Blob;
 }
 
-export async function loadPhoto(file: Blob, longestSide: number): Promise<Photo> {
+async function drawPhoto(file: Blob, longestSide: number): Promise<HTMLCanvasElement> {
   let bitmap: ImageBitmap;
   try {
     bitmap = await createImageBitmap(file);
@@ -26,16 +28,40 @@ export async function loadPhoto(file: Blob, longestSide: number): Promise<Photo>
   canvas.width = Math.round(bitmap.width * scale);
   canvas.height = Math.round(bitmap.height * scale);
   const context = canvas.getContext('2d', { willReadFrequently: true })!;
+  context.imageSmoothingQuality = 'high';
   context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-  return { canvas, pixels: { data, width: canvas.width, height: canvas.height } };
+  return canvas;
 }
+
+export async function loadPhoto(file: Blob, longestSide: number): Promise<Photo> {
+  const canvas = await drawPhoto(file, longestSide);
+  const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
+  return { canvas, pixels: { data, width: canvas.width, height: canvas.height }, file };
+}
+
+/** The reader sees barcodes that are upright or sideways, not ones halfway between. */
+function tilted(source: HTMLCanvasElement): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = Math.ceil(Math.hypot(source.width, source.height));
+  const context = canvas.getContext('2d', { willReadFrequently: true })!;
+  context.translate(canvas.width / 2, canvas.height / 2);
+  context.rotate(Math.PI / 4);
+  context.drawImage(source, -source.width / 2, -source.height / 2);
+  return canvas;
+}
+
+/** Sizes to try after the working size: large for a barcode far away, small because shrinking removes blur and grain. */
+const BARCODE_SIZES = [3000, 900];
 
 async function readBarcode(photo: Photo): Promise<string | undefined> {
   try {
-    const codes = await new BarcodeDetector({ formats: ['ean_13'] }).detect(photo.canvas);
-    return codes.map((c) => (/^97[89]/.test(c.rawValue) ? toIsbn13(c.rawValue) : undefined)).find(Boolean);
+    const detector = new BarcodeDetector({ formats: ['ean_13'] });
+    const read = async (canvas: HTMLCanvasElement) =>
+      (await detector.detect(canvas)).map((c) => (/^97[89]/.test(c.rawValue) ? toIsbn13(c.rawValue) : undefined)).find(Boolean);
+    let isbn = (await read(photo.canvas)) ?? (await read(tilted(photo.canvas)));
+    for (const size of BARCODE_SIZES) isbn ??= await read(await drawPhoto(photo.file, size));
+    return isbn;
   } catch {
     return undefined;
   }

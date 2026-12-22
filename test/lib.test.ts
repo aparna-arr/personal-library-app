@@ -1,6 +1,8 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
+import initSqlJs from 'sql.js';
+import { booksFromCalibreDb } from '../src/lib/calibre';
+import { decodeText, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
 import { bestPhotoMatches, photoScore, sameBook, SURE } from '../src/lib/match';
 import { LibraryIndex } from '../src/lib/search';
 import { LibraryStore, planAdd } from '../src/lib/store';
@@ -135,6 +137,31 @@ Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
     const swapped = draftFromTable([['Frank Herbert', 'Dune']], { titleColumn: 1, authorColumn: 0 });
     expect(swapped.groups[0]!.books[0]).toEqual({ title: 'Dune', author: 'Frank Herbert' });
   });
+  it('finds the column names below a heading', () => {
+    const draft = draftFromTable([['My Books 2026'], ['Author', 'Book title', 'Notes'], ['Frank Herbert', 'Dune', 'x']]);
+    expect(draft.groups[0]!.books).toEqual([{ title: 'Dune', author: 'Frank Herbert' }]);
+  });
+  it('does not count books marked as not owned', () => {
+    const draft = draftFromTable([['Title', 'Author', 'Own?'], ['Dune', 'Frank Herbert', 'Yes'], ['Emma', 'Jane Austen', 'No'], ['Beloved', 'Toni Morrison', '']]);
+    expect(draft.groups.map((g) => [g.status, g.books.length])).toEqual([['owned', 1], ['wanted', 2]]);
+  });
+  it('joins first and last names', () => {
+    const draft = draftFromTable([['Title', 'Author First Name', 'Author Last Name'], ['Dune', 'Frank', 'Herbert']]);
+    expect(draft.groups[0]!.books[0]!.author).toBe('Frank Herbert');
+  });
+  it('uses every sheet that lists books', () => {
+    const draft = draftFromSheets([
+      { name: 'Notes', rows: [['Read me']] },
+      { name: 'Shelf', rows: [['Title', 'Author'], ['Dune', 'Frank Herbert']] },
+      { name: 'Wishlist', rows: [['Title', 'Author'], ['Emma', 'Jane Austen']] },
+    ]);
+    expect(draft.groups.map((g) => [g.name, g.status, g.books[0]!.title])).toEqual([['Shelf', 'owned', 'Dune'], ['Wishlist', 'wanted', 'Emma']]);
+  });
+  it('keeps accents from older text files', () => {
+    const bytes = Uint8Array.from([0x4d, 0x69, 0x73, 0xe9, 0x72, 0x61, 0x62, 0x6c, 0x65, 0x73]);
+    expect(decodeText(bytes.buffer)).toBe('Misérables');
+    expect(decodeText(new TextEncoder().encode('Misérables').slice().buffer)).toBe('Misérables');
+  });
   it('reads text lists', () => {
     const draft = draftFromText('1. Dune by Frank Herbert\n- Emma - Jane Austen\n\n• "Beloved"\n1984 by George Orwell\nDeath by Black Hole\nCatch-22\n9780441013593');
     expect(draft.groups[0]!.books.map((b) => [b.title, b.author])).toEqual([
@@ -175,5 +202,69 @@ describe('store', () => {
     const start = performance.now();
     expect(planAdd([], list).added).toHaveLength(5000);
     expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe('Calibre', () => {
+  const CATALOG = `author_sort,authors,id,isbn,pubdate,title,uuid
+"Herbert, Frank","Frank Herbert","1","9780441013593","1965-08-01T00:00:00+00:00","Dune","u1"
+"Gaiman, Neil & Pratchett, Terry","Neil Gaiman & Terry Pratchett","2","","0101-01-01T00:00:00+00:00","Good Omens","u2"
+"Unknown","Unknown","3","","0101-01-01T00:00:00+00:00","Beowulf","u3"`;
+  const read = (csv: string) => draftFromTable(parseCsv(csv)).groups[0]!.books.map((b) => ({ ...b, status: 'owned' as const }));
+  const apply = (library: Book[], plan: ReturnType<typeof planAdd>) => {
+    const next = new Map(library.map((b) => [b.id, b]));
+    for (const b of [...plan.added, ...plan.promoted, ...plan.updated, ...plan.linked]) next.set(b.id, b);
+    return [...next.values()];
+  };
+  const counts = (p: ReturnType<typeof planAdd>) => [p.added.length, p.promoted.length, p.updated.length, p.linked.length];
+
+  it('reads a CSV catalog', () => {
+    expect(read(CATALOG).map(({ title, author, isbn, year }) => [title, author, isbn, year])).toEqual([
+      ['Dune', 'Frank Herbert', '9780441013593', 1965],
+      ['Good Omens', 'Neil Gaiman, Terry Pratchett', undefined, undefined],
+      ['Beowulf', '', undefined, undefined],
+    ]);
+  });
+  it('reads metadata.db', async () => {
+    const db = new (await initSqlJs()).Database();
+    db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT);
+      CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+      CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
+      INSERT INTO books VALUES (1, 'Good Omens', '1990-05-01 00:00:00+00:00', 'u2'), (2, 'Loose', '0101-01-01 00:00:00+00:00', 'u9');
+      INSERT INTO authors VALUES (1, 'Terry Pratchett'), (2, 'Gaiman| Neil');
+      INSERT INTO books_authors_link VALUES (1, 1, 2), (2, 1, 1);
+      INSERT INTO identifiers VALUES (1, 1, 'goodreads', '12067'), (2, 1, 'isbn', '9780060853983');`);
+    const books = booksFromCalibreDb(db);
+    expect(books[0]).toMatchObject({ title: 'Good Omens', author: 'Neil Gaiman, Terry Pratchett', isbn: '9780060853983', year: 1990, calibre: { id: 'u2' } });
+    expect(books[1]).toMatchObject({ title: 'Loose', author: '' });
+  });
+  it('changes nothing when the same library is imported again', () => {
+    const library = apply([], planAdd([], read(CATALOG)));
+    expect(counts(planAdd(library, read(CATALOG)))).toEqual([0, 0, 0, 0]);
+  });
+  it('takes over changes and new books, even after a rename', () => {
+    const library = apply([], planAdd([], read(CATALOG)));
+    const later = `${CATALOG.replace('"Beowulf"', '"The Tale of Grendel"')}\n"x","Jane Austen","4","","","Emma","u4"`;
+    const plan = planAdd(library, read(later));
+    expect(counts(plan)).toEqual([1, 0, 1, 0]);
+    expect(plan.updated[0]!.title).toBe('The Tale of Grendel');
+    expect(counts(planAdd(apply(library, plan), read(later)))).toEqual([0, 0, 0, 0]);
+  });
+  it('keeps details edited in the app', () => {
+    const library = apply([], planAdd([], read(CATALOG))).map((b) => (b.title === 'Beowulf' ? { ...b, title: 'My Beowulf' } : b));
+    const later = CATALOG.replace('"Beowulf"', '"Beowulf (new)"').replace('"Unknown","Unknown"', '"x","Seamus Heaney"');
+    const plan = planAdd(library, read(later));
+    expect(plan.updated.map((b) => [b.title, b.author])).toEqual([['My Beowulf', 'Seamus Heaney']]);
+  });
+  it('joins books that came from elsewhere, without duplicating them', () => {
+    const library = planAdd([], [
+      { title: 'Dune (Dune, #1)', author: 'Frank Herbert', status: 'owned' },
+      { title: 'Good Omens', author: 'Terry Pratchett', status: 'wanted' },
+    ]).added;
+    const plan = planAdd(library, read(CATALOG));
+    expect(counts(plan)).toEqual([1, 1, 0, 1]);
+    expect(plan.linked[0]!.title).toBe('Dune (Dune, #1)');
+    expect(counts(planAdd(apply(library, plan), read(CATALOG)))).toEqual([0, 0, 0, 0]);
   });
 });

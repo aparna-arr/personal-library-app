@@ -2,6 +2,7 @@
 // Set SHOTS to a folder to save screenshots. Open Library is replaced by a small stand-in.
 import { chromium } from 'playwright';
 import { preview } from 'vite';
+import initSqlJs from 'sql.js';
 import assert from 'node:assert/strict';
 
 const server = await preview({ preview: { port: 4179 } });
@@ -148,6 +149,78 @@ await step('photo of an owned book', async () => {
   await shot('9-photo-owned');
   await button('Close').click();
 });
+/** Draws the back of a book: an EAN-13 barcode and nothing to read. */
+const barcode = async (digits, angle) => {
+  const L = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+  const flip = (s) => s.replace(/./g, (c) => (c === '1' ? '0' : '1'));
+  const parity = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'][digits[0]];
+  const left = [...digits.slice(1, 7)].map((d, i) => (parity[i] === 'L' ? L[d] : [...flip(L[d])].reverse().join(''))).join('');
+  const right = [...digits.slice(7)].map((d) => flip(L[d])).join('');
+  const bars = [...`101${left}01010${right}101`].map((b) => `<i style="width:3px;height:120px;background:${b === '1' ? '#000' : '#fff'}"></i>`).join('');
+  const p = await context.newPage();
+  await p.setViewportSize({ width: 600, height: 860 });
+  await p.setContent(`<body style="margin:0;height:860px;background:#7a4632;display:grid;place-items:center"><div style="display:flex;background:#fff;padding:20px 40px;rotate:${angle}deg">${bars}</div>`);
+  const buffer = await p.screenshot({ type: 'jpeg' });
+  await p.close();
+  return { name: 'back.jpg', mimeType: 'image/jpeg', buffer };
+};
+await step('photo of a barcode, straight and tilted', async () => {
+  for (const angle of [0, 45]) {
+    await camera.setInputFiles(await barcode('9780441013593', angle));
+    await page.getByText('You own this').waitFor({ timeout: 60_000 });
+    await button('Close').click();
+  }
+});
+await step('imports an Excel file with a heading, an owned column and a second sheet', async () => {
+  await button('Add books').click();
+  await button(/Import a file/).click();
+  await page.locator('dialog input[type=file]').setInputFiles('e2e/fixtures/books.xlsx');
+  await button('Add 3 books').waitFor();
+  await shot('12-excel');
+  await button('Add 3 books').click();
+  await button('Owned 6').waitFor();
+  await button('Want to read 3').waitFor();
+  await button('Undo').click();
+  await button('Owned 5').waitFor();
+});
+/** A small metadata.db with the tables of Calibre that the app reads. */
+const calibre = async (books) => {
+  const db = new (await initSqlJs()).Database();
+  db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT);
+    CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+    CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);`);
+  books.forEach(([title, author], i) => {
+    db.run('INSERT INTO books VALUES (?, ?, ?, ?)', [i, title, '2001-01-01 00:00:00+00:00', `uuid-${i}`]);
+    db.run('INSERT INTO authors VALUES (?, ?)', [i, author]);
+    db.run('INSERT INTO books_authors_link VALUES (?, ?, ?)', [i, i, i]);
+  });
+  return { name: 'metadata.db', mimeType: 'application/octet-stream', buffer: Buffer.from(db.export()) };
+};
+await step('imports a Calibre library, then updates from it', async () => {
+  const open = async (books) => {
+    await button('Add books').click();
+    await button(/Import a file/).click();
+    await page.locator('dialog input[type=file]').setInputFiles(await calibre(books));
+  };
+  await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred', 'Octavia E. Butler']]);
+  await page.getByText('1 already in your library').waitFor();
+  await button('Add 2 books').click();
+  await button('Owned 6').waitFor();
+  await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred: A Novel', 'Octavia E. Butler'], ['Walden', 'Henry David Thoreau']]);
+  await page.getByText('1 new book, 1 changed in Calibre').waitFor();
+  await fits('calibre');
+  await shot('13-calibre');
+  await button('Update library').click();
+  await page.getByText('Added 1 book, updated 1').waitFor();
+  await button('Owned 7').waitFor();
+  await search.fill('kindred');
+  await page.getByText('Kindred: A Novel').first().waitFor();
+  await search.fill('');
+  await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred: A Novel', 'Octavia E. Butler']]);
+  await page.getByText('1 book from an earlier import is not in this file').waitFor();
+  await button('Close').click();
+});
 await step('photo of a book that is not in the library', async () => {
   await camera.setInputFiles(await cover('Emma', 'Jane Austen'));
   await page.locator('.verdict.absent').waitFor({ timeout: 60_000 });
@@ -170,7 +243,7 @@ await step('works with no connection once loaded', async () => {
   await server.close();
   await context.setOffline(true);
   await page.reload();
-  await button('Owned 5').waitFor();
+  await button('Owned 7').waitFor();
   await camera.setInputFiles(await cover('Island of the Blue Dolphins', "Scott O'Dell"));
   await page.getByText('You own this').waitFor({ timeout: 60_000 });
   await context.setOffline(false);

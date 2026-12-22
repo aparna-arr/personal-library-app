@@ -10,43 +10,87 @@ export interface AddResult {
   added: Book[];
   /** Books that were on the wanted list and are now owned. */
   promoted: Book[];
+  /** Books whose details changed in Calibre since the last import. */
+  updated: Book[];
+  /** Books now known to be the same as one in Calibre. Nothing the person sees has changed. */
+  linked: Book[];
   skipped: number;
+}
+
+const DETAILS = ['title', 'author', 'isbn', 'year'] as const;
+
+/** Takes over what changed in Calibre, but keeps details that were edited in this app. */
+function updateFromCalibre(book: Book, link: NonNullable<Book['calibre']>): { book: Book; changed: boolean } {
+  const before = book.calibre!.seen;
+  const next: Book = { ...book, calibre: link };
+  let changed = false;
+  for (const field of DETAILS) {
+    if (link.seen[field] === before[field] || book[field] !== before[field]) continue;
+    if (link.seen[field] === undefined) delete next[field];
+    else Object.assign(next, { [field]: link.seen[field] });
+    changed = true;
+  }
+  // The cover was looked up for the old title.
+  if (next.title !== book.title) delete next.coverId;
+  return { book: next, changed };
 }
 
 /** Decides what adding a list of books changes, without duplicating any. */
 export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
   const finder = new DuplicateFinder<Book>(existing);
-  const result: AddResult = { added: [], promoted: [], skipped: 0 };
+  const inCalibre = new Map(existing.flatMap((b) => (b.calibre ? [[b.calibre.id, b] as const] : [])));
   const now = new Date().toISOString();
-  const fresh = new Set<Book>();
+  const added = new Map<string, Book>();
+  const changes = new Map<string, { book: Book; kind: 'promoted' | 'updated' | 'linked' }>();
+  let skipped = 0;
+
   for (const item of incoming) {
-    const match = finder.find(item);
+    const match = (item.calibre && inCalibre.get(item.calibre.id)) ?? finder.find(item);
     if (!match) {
       const book: Book = { ...item, id: crypto.randomUUID(), addedAt: now };
       finder.add(book);
-      fresh.add(book);
-      result.added.push(book);
-    } else if (match.status === 'wanted' && item.status === 'owned') {
-      if (fresh.has(match)) {
-        match.status = 'owned';
-        result.skipped++;
-        continue;
+      added.set(book.id, book);
+      continue;
+    }
+    if (added.has(match.id)) {
+      if (item.status === 'owned') match.status = 'owned';
+      skipped++;
+      continue;
+    }
+
+    const earlier = changes.get(match.id);
+    let book = earlier?.book ?? match;
+    let kind = earlier?.kind;
+    if (item.calibre && !book.calibre) {
+      book = { ...book, calibre: item.calibre };
+      kind ??= 'linked';
+    } else if (item.calibre && book.calibre?.id === item.calibre.id) {
+      const update = updateFromCalibre(book, item.calibre);
+      if (update.changed) {
+        book = update.book;
+        kind = kind === 'promoted' ? kind : 'updated';
+      } else if (DETAILS.some((f) => book.calibre!.seen[f] !== item.calibre!.seen[f])) {
+        book = update.book;
+        kind ??= 'linked';
       }
-      const book: Book = {
-        ...match,
-        isbn: match.isbn ?? item.isbn,
-        coverId: match.coverId ?? item.coverId,
-        year: match.year ?? item.year,
-        author: match.author || item.author,
+    }
+    if (book.status === 'wanted' && item.status === 'owned') {
+      book = {
+        ...book,
+        isbn: book.isbn ?? item.isbn,
+        coverId: book.coverId ?? item.coverId,
+        year: book.year ?? item.year,
+        author: book.author || item.author,
         status: 'owned',
       };
-      if (result.promoted.some((b) => b.id === book.id)) result.skipped++;
-      else result.promoted.push(book);
-    } else {
-      result.skipped++;
+      kind = 'promoted';
     }
+    if (kind) changes.set(match.id, { book, kind });
+    if (kind === earlier?.kind || kind === 'linked') skipped++;
   }
-  return result;
+
+  const of = (kind: string) => [...changes.values()].filter((c) => c.kind === kind).map((c) => c.book);
+  return { added: [...added.values()], promoted: of('promoted'), updated: of('updated'), linked: of('linked'), skipped };
 }
 
 export class LibraryStore {
@@ -63,7 +107,7 @@ export class LibraryStore {
 
   async add(incoming: NewBook[]): Promise<AddResult> {
     const plan = planAdd(await this.all(), incoming);
-    await this.put([...plan.added, ...plan.promoted]);
+    await this.put([...plan.added, ...plan.promoted, ...plan.updated, ...plan.linked]);
     return plan;
   }
 

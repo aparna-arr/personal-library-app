@@ -1,8 +1,9 @@
+import { booksFromCalibreCatalog, booksFromCalibreDb, isCalibreCatalog } from './calibre';
 import Papa from 'papaparse';
 import { toIsbn13, words } from './text';
 import type { NewBook, Status } from './types';
 
-export type Source = 'goodreads' | 'storygraph' | 'library' | 'table' | 'text';
+export type Source = 'goodreads' | 'storygraph' | 'library' | 'calibre' | 'table' | 'text';
 export type Table = string[][];
 
 /** Books that share a shelf, so the person can say once whether they own them. */
@@ -23,9 +24,12 @@ export interface ImportDraft {
 
 const NAMES = {
   title: ['title', 'book title', 'book', 'name', 'book name', 'titles'],
-  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author'],
-  isbn: ['isbn13', 'isbn 13', 'isbn', 'isbn uid', 'isbn10', 'isbn 10', 'ean'],
+  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'creator', 'creators', 'author s name'],
+  isbn: ['isbn13', 'isbn 13', 'isbn', 'isbn uid', 'isbn10', 'isbn 10', 'ean', 'ean isbn13'],
   year: ['original publication year', 'year published', 'year', 'publication year', 'published', 'first published'],
+  firstName: ['author first name', 'author first', 'first name', 'author given name'],
+  lastName: ['author last name', 'author last', 'last name', 'surname', 'author surname'],
+  owned: ['owned', 'own', 'own it', 'i own it', 'do i own it', 'have', 'have it', 'in library', 'in my library'],
 };
 
 const key = (s: string) => words(s).join(' ');
@@ -86,8 +90,47 @@ const SHELF_NAMES: Record<string, string> = {
 };
 const shelfName = (s: string) => SHELF_NAMES[s] ?? s.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
+/** Skips a heading such as "My books 2026" above the row that names the columns. */
+function fromHeader(rows: Table): Table {
+  const at = rows.slice(0, 15).findIndex((row, i) => {
+    const found = (names: string[]) => findColumns(row, names).length > 0;
+    return found(NAMES.title) && (i === 0 || found(NAMES.author) || found(NAMES.isbn) || found(NAMES.lastName));
+  });
+  return at > 0 ? rows.slice(at) : rows;
+}
+
+const namesTitle = (rows: Table) => findColumns(fromHeader(rows)[0] ?? [], NAMES.title).length > 0;
+
+/** Reads a spreadsheet file. Every sheet that names a title column is used. */
+export function draftFromSheets(sheets: { name: string; rows: Table }[]): ImportDraft {
+  const filled = sheets.filter((s) => s.rows.length);
+  const lists = filled.filter((s) => namesTitle(s.rows) && fromHeader(s.rows).length > 1);
+  if (lists.length < 2) return draftFromTable((lists[0] ?? filled[0])?.rows ?? []);
+  const drafts = lists.map((s) => ({ name: s.name, draft: draftFromTable(s.rows) }));
+  return {
+    source: 'table',
+    unreadable: drafts.reduce((n, d) => n + d.draft.unreadable, 0),
+    groups: drafts.flatMap(({ name, draft }) =>
+      draft.groups.map((g) => ({
+        ...g,
+        name: draft.groups.length > 1 ? `${name}: ${g.name}` : name,
+        status: /wish|want|to.?(read|buy)|tbr/i.test(name) && g.name === 'All books' ? ('wanted' as const) : g.status,
+      })),
+    ),
+  };
+}
+
+/** An import problem that is worth explaining to the person. */
+export class ImportError extends Error {}
+
+function calibreDraft(all: ShelfGroup['books']): ImportDraft {
+  const books = all.filter((b) => b.title);
+  return { source: 'calibre', unreadable: all.length - books.length, groups: nonEmpty([{ name: 'Calibre library', status: 'owned', books }]) };
+}
+
 /** Reads a table from any source. `choice` overrides the guessed columns. */
 export function draftFromTable(rows: Table, choice?: { titleColumn: number; authorColumn: number }): ImportDraft {
+  rows = fromHeader(rows);
   const header = rows[0] ?? [];
   const keys = header.map(key);
   const has = (name: string) => keys.includes(name);
@@ -99,6 +142,7 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   };
   const at = (name: string) => keys.indexOf(name);
 
+  if (isCalibreCatalog(header.map((h) => h.trim()))) return calibreDraft(booksFromCalibreCatalog(rows));
   if (has('title') && has('exclusive shelf')) {
     return shelved('goodreads', rows, columns, false, (row) => ({
       shelf: row[at('exclusive shelf')]?.trim() || 'read',
@@ -127,17 +171,34 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   const hasHeader = columns.title.length > 0 || columns.author.length > 0;
   const titleColumn = choice?.titleColumn ?? columns.title[0] ?? (columns.author[0] === 0 ? 1 : 0);
   const width = Math.max(...rows.map((r) => r.length), 1);
-  const authorColumn = choice?.authorColumn ?? columns.author[0] ?? (width > 1 ? (titleColumn === 0 ? 1 : 0) : -1);
+  const authorColumn = choice?.authorColumn ?? columns.author[0] ?? findColumns(header, NAMES.lastName)[0] ?? (width > 1 ? (titleColumn === 0 ? 1 : 0) : -1);
   const read = readRows(hasHeader ? rows.slice(1) : rows, {
     ...columns,
     title: [titleColumn],
     author: authorColumn >= 0 ? [authorColumn] : [],
   });
   const { good, unreadable } = split(read);
+  // Keep first and last names together when they have a column each.
+  const [firstName] = findColumns(header, NAMES.firstName);
+  const [lastName] = findColumns(header, NAMES.lastName);
+  if (lastName !== undefined && !columns.author.length && !choice) {
+    for (const r of good) r.book.author = [r.row[firstName ?? -1], r.row[lastName]].map((n) => n?.trim()).filter(Boolean).join(' ');
+  }
+  // A column that says which books are owned must not be ignored: "no" is not a book on the shelf.
+  const [ownedColumn] = findColumns(header, NAMES.owned);
+  const isOwned = (r: ReadRow) => ownedColumn === undefined || /^(y|yes|true|x|✓|✔|owned|[1-9]\d*)$/i.test(r.row[ownedColumn]?.trim() ?? '');
+  const owned = good.filter(isOwned);
+  const others = good.filter((r) => !isOwned(r));
+  const books = (list: ReadRow[]) => list.map((r) => r.book);
   return {
     source: 'table',
     unreadable,
-    groups: nonEmpty([{ name: 'All books', status: 'owned', books: good.map((r) => r.book) }]),
+    groups: others.length
+      ? nonEmpty([
+          { name: 'Marked as owned', status: 'owned', books: books(owned) },
+          { name: 'Not marked as owned', status: 'wanted', books: books(others) },
+        ])
+      : nonEmpty([{ name: 'All books', status: 'owned', books: books(good) }]),
     table: {
       rows,
       header: Array.from({ length: width }, (_, i) => (hasHeader && header[i]?.trim()) || `Column ${i + 1}`),
@@ -205,23 +266,49 @@ export function draftFromText(text: string): ImportDraft {
   return { source: 'text', unreadable: 0, groups: nonEmpty([{ name: 'All books', status: 'owned', books }]) };
 }
 
+/** Excel on Windows still saves CSV files in older encodings, which would garble "é". */
+export function decodeText(bytes: ArrayBuffer): string {
+  const [a, b] = new Uint8Array(bytes.slice(0, 2));
+  if (a === 0xff && b === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (a === 0xfe && b === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
+}
+
+async function draftFromCalibreDb(bytes: Uint8Array): Promise<ImportDraft> {
+  const [{ default: initSqlJs }, { default: wasmUrl }] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm-browser.wasm?url')]);
+  const db = new (await initSqlJs({ locateFile: () => wasmUrl })).Database(bytes);
+  try {
+    return calibreDraft(booksFromCalibreDb(db));
+  } catch {
+    throw new ImportError('This database is not a Calibre library. Choose the file named metadata.db in your Calibre library folder.');
+  } finally {
+    db.close();
+  }
+}
+
 export async function draftFromFile(file: File): Promise<ImportDraft> {
   const name = file.name.toLowerCase();
   const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
   if (head[0] === 0x50 && head[1] === 0x4b) {
-    const { readSheet } = await import('read-excel-file/browser');
-    const sheet = await readSheet(file);
-    return draftFromTable(
-      sheet
-        .map((row) => row.map((cell) => (cell instanceof Date ? cell.toISOString().slice(0, 10) : String(cell ?? ''))))
-        .filter((row) => row.some((cell) => cell.trim())),
+    const { default: readSheets } = await import('read-excel-file/browser');
+    const text = (cell: unknown) => (cell instanceof Date ? cell.toISOString().slice(0, 10) : String(cell ?? ''));
+    return draftFromSheets(
+      (await readSheets(file)).map(({ sheet, data }) => ({
+        name: sheet,
+        rows: data.map((row) => row.map(text)).filter((row) => row.some((cell) => cell.trim())),
+      })),
     );
   }
   if (name.endsWith('.xls') || (head[0] === 0xd0 && head[1] === 0xcf)) {
-    throw new Error('This is an older Excel file (.xls). Open it in Excel, save it as .xlsx or .csv, and try again.');
+    throw new ImportError('This is an older Excel file (.xls). Open it in Excel, save it as .xlsx or .csv, and try again.');
   }
-  const text = await file.text();
-  if (/\.(csv|tsv)$/.test(name) || /^\uFEFF?"?(book id|title|author)"?[,;\t]/i.test(text)) return draftFromTable(parseCsv(text));
+  if (String.fromCharCode(...head) === 'SQLi') return draftFromCalibreDb(new Uint8Array(await file.arrayBuffer()));
+  const text = decodeText(await file.arrayBuffer());
+  if (/\.(csv|tsv)$/.test(name) || /^\uFEFF?"?(book id|title|authors?|author_sort)"?[,;\t]/i.test(text)) return draftFromTable(parseCsv(text));
   return draftFromText(text);
 }
 

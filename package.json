@@ -19,11 +19,13 @@
     "onnxruntime-web": "^1.31.1",
     "papaparse": "^5.7.2",
     "preact": "^11.3.0",
-    "read-excel-file": "^9.3.32"
+    "read-excel-file": "^9.3.32",
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.6",
     "@types/papaparse": "^5.5.3",
+    "@types/sql.js": "^1.16.1",
     "fake-indexeddb": "^6.2.9",
     "playwright": "^1.66.1",
     "typescript": "^7.1.2",

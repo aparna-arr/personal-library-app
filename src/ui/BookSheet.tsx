@@ -12,7 +12,7 @@ export function BookSheet({ book, onSave, onRemove, onClose }: { book: Book; onS
         <Cover book={book} large />
         <div>
           <StatusPicker value={book.status} onChange={(status) => onSave({ ...book, status })} />
-          {book.year && <p>First published in {book.year}</p>}
+          {book.year && <p>{book.calibre ? 'Published' : 'First published'} in {book.year}</p>}
           {book.isbn && <p>ISBN {book.isbn}</p>}
         </div>
       </div>

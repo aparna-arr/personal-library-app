@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { draftFromFile, draftFromTable, draftFromText, type ImportDraft, type ShelfGroup } from '../lib/importers';
+import { draftFromFile, draftFromTable, draftFromText, ImportError, type ImportDraft, type ShelfGroup } from '../lib/importers';
 import { DuplicateFinder } from '../lib/match';
 import { lookupIsbn, suggest } from '../lib/openlibrary';
 import { identifySpines, loadPhoto, readShelf, type Spine } from '../lib/photo';
-import type { AddResult } from '../lib/store';
+import { planAdd, type AddResult } from '../lib/store';
 import type { Book, BookInfo, NewBook, Status } from '../lib/types';
 import { AddChoices, Badge } from './App';
 import { BookText, Cover, Icon, PhotoButton, plural, Progress, readingLabel, Sheet, StatusPicker } from './parts';
@@ -159,7 +159,7 @@ function AddFile(props: Props) {
       if (d.groups.length || d.table) setDraft(d);
       else setError('No books were found in this file.');
     } catch (e) {
-      setError(e instanceof Error && e.message.includes('.xls') ? e.message : 'This file could not be read. Try saving it as CSV first.');
+      setError(e instanceof ImportError ? e.message : 'This file could not be read. Try saving it as CSV first.');
     }
   };
   if (draft) return <Review {...props} draft={draft} onDraft={setDraft} />;
@@ -168,10 +168,15 @@ function AddFile(props: Props) {
       <label class="drop" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); void pick(e.dataTransfer?.files[0]); }}>
         <Icon name="file" />
         <strong>Choose a file</strong>
-        <small>CSV, Excel (.xlsx) or plain text</small>
-        <input type="file" accept=".csv,.tsv,.txt,.xlsx,.xls,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" onChange={(e) => pick(e.currentTarget.files?.[0])} />
+        <small>CSV, Excel (.xlsx), Calibre (metadata.db) or plain text</small>
+        <input type="file" accept=".db,.csv,.tsv,.txt,.xlsx,.xls,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" onChange={(e) => pick(e.currentTarget.files?.[0])} />
       </label>
       {error && <p class="error" role="alert">{error}</p>}
+      <details>
+        <summary>Add or update from Calibre</summary>
+        <p>Choose the file named metadata.db in your Calibre library folder. If that folder is not on this device, copy the file over or open it from your cloud storage. A CSV catalog made by Calibre works too.</p>
+        <p>To update later, choose the newest copy of the file again. New books are added, changes made in Calibre are copied, and nothing is added twice.</p>
+      </details>
       <details>
         <summary>Get your file from Goodreads</summary>
         <p>On the Goodreads website, open My Books, then Import and export, and choose Export Library. Download the file when it is ready.</p>
@@ -199,7 +204,7 @@ function AddText(props: Props) {
   );
 }
 
-const SOURCES = { goodreads: 'Goodreads export', storygraph: 'StoryGraph export', library: 'My Library backup', table: 'Spreadsheet', text: 'Text list' };
+const SOURCES = { goodreads: 'Goodreads export', storygraph: 'StoryGraph export', library: 'My Library backup', calibre: 'Calibre library', table: 'Spreadsheet', text: 'Text list' };
 
 /** Shows what an import will do before it happens. */
 function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: ImportDraft; onDraft: (d: ImportDraft) => void }) {
@@ -210,6 +215,18 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
   const chosen = draft.groups.filter((g) => g.status !== 'skip');
   const total = chosen.reduce((n, g) => n + g.books.length, 0);
   const have = useMemo(() => chosen.reduce((n, g) => n + g.books.filter((b) => finder.find(b)).length, 0), [draft, finder]);
+
+  // Importing from Calibre again is an update, so say what it will change.
+  const update = useMemo(() => {
+    if (draft.source !== 'calibre' || !books.some((b) => b.calibre)) return undefined;
+    const plan = planAdd(books, chosen.flatMap((g) => g.books.map((b) => ({ ...b, status: g.status as Status }))));
+    const inFile = new Set(draft.groups.flatMap((g) => g.books.map((b) => b.calibre?.id)));
+    return {
+      added: plan.added.length + plan.promoted.length,
+      changed: plan.updated.length,
+      gone: books.filter((b) => b.calibre && !inFile.has(b.calibre.id)).length,
+    };
+  }, [draft, books]);
 
   const finish = async () => {
     const list: NewBook[] = chosen.flatMap((g) => g.books.map((b) => ({ ...b, status: g.status as Status })));
@@ -235,7 +252,9 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
     <>
       <p class="hint">
         {SOURCES[draft.source]} with {plural(draft.groups.reduce((n, g) => n + g.books.length, 0), 'book')}.
-        {have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
+        {update && ` ${plural(update.added, 'new book')}, ${update.changed.toLocaleString()} changed in Calibre.`}
+        {!!update?.gone && ` ${plural(update.gone, 'book')} from an earlier import ${update.gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
+        {!update && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
         {draft.unreadable > 0 && ` ${plural(draft.unreadable, 'row')} had no title and will be left out.`}
       </p>
       {table && (
@@ -269,7 +288,7 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
           </ul>
         </section>
       ))}
-      <button class="primary wide stick" disabled={!total} onClick={finish}>Add {plural(total, 'book')}</button>
+      <button class="primary wide stick" disabled={!total} onClick={finish}>{update ? 'Update library' : `Add ${plural(total, 'book')}`}</button>
     </>
   );
 }

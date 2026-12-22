@@ -13,6 +13,8 @@ export interface BookInfo {
 
 export interface NewBook extends BookInfo {
   status: Status;
+  /** Set on books from Calibre: its id, and the details it had at the last import. */
+  calibre?: { id: string; seen: BookInfo };
 }
 
 export interface Book extends NewBook {
