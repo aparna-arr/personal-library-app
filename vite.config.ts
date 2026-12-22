@@ -2,13 +2,17 @@ import preact from '@preact/preset-vite';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig({
+// `android` mode builds the copy that is packed inside the APK.
+export default defineConfig(({ mode }) => ({
+  build: { outDir: mode === 'android' ? 'dist-android' : 'dist', emptyOutDir: true, cssTarget: 'chrome111' },
   // Relative, so the app works at any address, such as a GitHub Pages subfolder.
   base: './',
   worker: { format: 'es' },
   plugins: [
     preact(),
     VitePWA({
+      // The APK already holds every file, so it needs no offline copy.
+      disable: mode === 'android',
       registerType: 'autoUpdate',
       includeAssets: ['icon.svg', 'icon-192.png'],
       manifest: {
@@ -44,4 +48,4 @@ export default defineConfig({
       },
     }),
   ],
-});
+}));

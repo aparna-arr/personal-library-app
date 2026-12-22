@@ -83,6 +83,15 @@ export function App({ store }: { store: LibraryStore }) {
     setToast({ text: `Removed ${book.title}`, undo: () => save(book) });
   };
 
+  useEffect(() => {
+    window.goBack = () => {
+      if (open) setOpen(open.sheet === 'add' && open.mode !== 'menu' && !open.query ? { sheet: 'add', mode: 'menu' } : undefined);
+      else if (query) setQuery('');
+      else return false;
+      return true;
+    };
+  }, [open, query]);
+
   const check = (file: File) => setOpen({ sheet: 'check', file });
   if (!books) return null;
   const close = () => setOpen(undefined);

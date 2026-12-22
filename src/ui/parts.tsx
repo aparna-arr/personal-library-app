@@ -1,6 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { coverUrl } from '../lib/openlibrary';
+import { IN_APK } from '../platform';
 import type { BookInfo, Status } from '../lib/types';
 
 const PATHS = {
@@ -124,4 +125,4 @@ export function Progress({ label, fraction }: { label: string; fraction?: number
 export const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 export const readingLabel = (stage: 'loading' | 'reading') =>
-  stage === 'loading' ? 'Getting the text reader. This happens once and takes about 45 MB.' : 'Reading the words in your photo';
+  stage === 'loading' ? (IN_APK ? 'Starting the text reader' : 'Getting the text reader. This happens once and takes about 45 MB.') : 'Reading the words in your photo';
