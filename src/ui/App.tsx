@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { LibraryIndex } from '../lib/search';
 import type { AddResult, LibraryStore } from '../lib/store';
 import type { Book, NewBook, Status } from '../lib/types';
@@ -83,7 +83,8 @@ export function App({ store }: { store: LibraryStore }) {
     setToast({ text: `Removed ${book.title}`, undo: () => save(book) });
   };
 
-  useEffect(() => {
+  // Set before the screen is painted, so a quick press of the back button never acts on the previous screen.
+  useLayoutEffect(() => {
     window.goBack = () => {
       if (open) setOpen(open.sheet === 'add' && open.mode !== 'menu' && !open.query ? { sheet: 'add', mode: 'menu' } : undefined);
       else if (query) setQuery('');
@@ -230,7 +231,7 @@ export function App({ store }: { store: LibraryStore }) {
 
       {toast && (
         <div class="toast" role="status" popover="manual" ref={(el) => {
-            if (el?.isConnected && !el.matches(':popover-open')) el.showPopover();
+            if (el?.isConnected && el.showPopover && !el.matches(':popover-open')) el.showPopover();
           }}>
           <span>{toast.text}</span>
           {/* A sheet blocks everything behind it, so an Undo button there would not respond. */}

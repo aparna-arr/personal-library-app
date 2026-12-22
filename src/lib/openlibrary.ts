@@ -26,7 +26,7 @@ async function request(url: string, tries: number, signal?: AbortSignal): Promis
     await turn(signal);
     try {
       const limit = AbortSignal.timeout(10_000);
-      const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      const res = await fetch(url, { signal: signal && AbortSignal.any ? AbortSignal.any([signal, limit]) : (signal ?? limit) });
       if (res.ok) return res;
       if (attempt >= tries || (res.status < 500 && res.status !== 429)) throw new LookupError(`Open Library answered ${res.status}`);
     } catch (error) {

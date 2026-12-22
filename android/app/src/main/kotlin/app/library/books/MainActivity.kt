@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -94,6 +95,14 @@ class MainActivity : ComponentActivity() {
                 if (request.url.host == Uri.parse(HOME).host) return false
                 // Only this app's own pages may run in here. Links open in the browser.
                 open(Intent(Intent.ACTION_VIEW, request.url))
+                return true
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // Android may stop the page to free memory, for example while the camera is open. Start it again
+                // instead of letting the whole app close. The library is already saved.
+                waiting = null
+                if (!isFinishing) recreate()
                 return true
             }
         }
