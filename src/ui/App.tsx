@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { LibraryIndex } from '../lib/search';
+import type { AddResult, LibraryStore } from '../lib/store';
+import type { Book, NewBook, Status } from '../lib/types';
+import { AddSheet, type AddMode } from './AddSheet';
+import { BookSheet } from './BookSheet';
+import { CheckSheet } from './CheckSheet';
+import { SettingsSheet } from './SettingsSheet';
+import { BookText, Cover, Icon, PhotoButton, plural } from './parts';
+
+type Open =
+  | { sheet: 'add'; mode: AddMode; query?: string }
+  | { sheet: 'check'; file: File }
+  | { sheet: 'book'; id: string }
+  | { sheet: 'settings' };
+
+interface Toast {
+  text: string;
+  undo?: () => Promise<void>;
+}
+
+const PAGE = 120;
+
+export function App({ store }: { store: LibraryStore }) {
+  const [books, setBooks] = useState<Book[]>();
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Status>('owned');
+  const [open, setOpen] = useState<Open>();
+  const [toast, setToast] = useState<Toast>();
+  const [shown, setShown] = useState(PAGE);
+  const input = useRef<HTMLInputElement>(null);
+
+  const reload = useCallback(async () => setBooks(await store.all()), [store]);
+  useEffect(() => void reload(), [reload]);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(undefined), 6000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
+  const searching = query.trim().length > 0;
+  const results = useMemo(() => index.search(query), [index, query]);
+  const visible = searching ? results : results.filter((b) => b.status === filter);
+  const count = (s: Status) => index.all.filter((b) => b.status === s).length;
+  useEffect(() => setShown(PAGE), [query, filter]);
+
+  const add = async (incoming: NewBook[]): Promise<AddResult> => {
+    const before = new Map((books ?? []).map((b) => [b.id, b]));
+    const result = await store.add(incoming);
+    // Ask the browser not to clear the library when space runs low.
+    void navigator.storage?.persist?.();
+    await reload();
+    const changed = result.added.length + result.promoted.length;
+    setToast({
+      text: changed
+        ? incoming.length === 1
+          ? `Added ${incoming[0]!.title}`
+          : `Added ${plural(changed, 'book')}${result.skipped ? `. ${result.skipped.toLocaleString()} already in your library` : ''}`
+        : incoming.length === 1
+          ? 'That book is already in your library'
+          : 'All of these are already in your library',
+      ...(changed && {
+        undo: async () => {
+          await store.remove(result.added.map((b) => b.id));
+          await store.put(result.promoted.map((b) => before.get(b.id)!).filter(Boolean));
+          await reload();
+        },
+      }),
+    });
+    return result;
+  };
+
+  const save = async (book: Book) => {
+    await store.put([book]);
+    await reload();
+  };
+
+  const remove = async (book: Book) => {
+    await store.remove([book.id]);
+    await reload();
+    setOpen(undefined);
+    setToast({ text: `Removed ${book.title}`, undo: () => save(book) });
+  };
+
+  const check = (file: File) => setOpen({ sheet: 'check', file });
+  if (!books) return null;
+  const close = () => setOpen(undefined);
+  const openBook = open?.sheet === 'book' ? books.find((b) => b.id === open.id) : undefined;
+
+  return (
+    <>
+      <main>
+        <div class="top">
+          <div class="heading">
+            <h1>Do I own it?</h1>
+            <button class="round" aria-label="Backup and settings" onClick={() => setOpen({ sheet: 'settings' })}>
+              <Icon name="more" />
+            </button>
+          </div>
+          <div class="search">
+            <Icon name="search" />
+            <input
+              ref={input}
+              type="search"
+              placeholder="Title or author"
+              aria-label="Search your library by title or author"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck={false}
+              enterkeyhint="search"
+              value={query}
+              onInput={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            />
+            {searching && (
+              <button
+                class="round"
+                aria-label="Clear search"
+                onClick={() => {
+                  setQuery('');
+                  input.current?.focus();
+                }}
+              >
+                <Icon name="close" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {books.length === 0 && !searching ? (
+          <section class="empty">
+            <h2>Start with the books you have</h2>
+            <p>Bring in a list you already keep, or photograph a shelf. Your library stays on this device.</p>
+            <AddChoices onPick={(mode) => setOpen({ sheet: 'add', mode })} />
+          </section>
+        ) : (
+          <>
+            {searching ? (
+              <p class="count" role="status">
+                {visible.length ? plural(visible.length, 'match', 'matches') : ''}
+              </p>
+            ) : (
+              <div class="filters" role="group" aria-label="Show">
+                <button aria-pressed={filter === 'owned'} onClick={() => setFilter('owned')}>
+                  Owned <span>{count('owned').toLocaleString()}</span>
+                </button>
+                <button aria-pressed={filter === 'wanted'} onClick={() => setFilter('wanted')}>
+                  Want to read <span>{count('wanted').toLocaleString()}</span>
+                </button>
+              </div>
+            )}
+            {visible.length > 0 && (
+              <ul class="books">
+                {visible.slice(0, shown).map((b) => (
+                  <li key={b.id}>
+                    <button class="book" onClick={() => setOpen({ sheet: 'book', id: b.id })}>
+                      <Cover book={b} />
+                      <BookText book={b} />
+                      {searching && <Badge status={b.status} />}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {visible.length > shown && <LoadMore onVisible={() => setShown((n) => n + PAGE)} />}
+            {!visible.length &&
+              (searching ? (
+                <section class="none">
+                  <h2>Not in your library</h2>
+                  <p>Nothing you own or want matches “{query.trim()}”.</p>
+                  <button class="primary" onClick={() => setOpen({ sheet: 'add', mode: 'title', query: query.trim() })}>
+                    <Icon name="plus" /> Add this book
+                  </button>
+                </section>
+              ) : (
+                <section class="none">
+                  <p>{filter === 'wanted' ? 'Books you want to read but do not own show up here.' : 'You have not added any books you own yet.'}</p>
+                </section>
+              ))}
+          </>
+        )}
+      </main>
+
+      <nav class="actions" aria-label="Actions">
+        <PhotoButton class="action strong" camera onPhoto={check}>
+          <Icon name="camera" /> Check a book
+        </PhotoButton>
+        <button class="action" onClick={() => setOpen({ sheet: 'add', mode: 'menu' })}>
+          <Icon name="plus" /> Add books
+        </button>
+      </nav>
+
+      {open?.sheet === 'add' && (
+        <AddSheet
+          key={open.mode + (open.query ?? '')}
+          mode={open.mode}
+          query={open.query ?? ''}
+          books={books}
+          onAdd={add}
+          onClose={close}
+          onMode={(mode) => setOpen({ sheet: 'add', mode })}
+        />
+      )}
+      {open?.sheet === 'check' && (
+        <CheckSheet
+          key={open.file.name + open.file.lastModified + open.file.size}
+          file={open.file}
+          books={books}
+          onAdd={add}
+          onClose={close}
+          onRetry={check}
+          onSearch={(q) => {
+            setQuery(q);
+            close();
+          }}
+        />
+      )}
+      {openBook && <BookSheet key={openBook.id} book={openBook} onSave={save} onRemove={remove} onClose={close} />}
+      {open?.sheet === 'settings' && <SettingsSheet books={books} onClose={close} />}
+
+      {toast && (
+        <div class="toast" role="status" popover="manual" ref={(el) => {
+            if (el?.isConnected && !el.matches(':popover-open')) el.showPopover();
+          }}>
+          <span>{toast.text}</span>
+          {/* A sheet blocks everything behind it, so an Undo button there would not respond. */}
+          {toast.undo && !open && (
+            <button
+              onClick={async () => {
+                await toast.undo!();
+                setToast(undefined);
+              }}
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+export const Badge = ({ status }: { status: Status }) => (
+  <span class={`badge ${status}`}>
+    {status === 'owned' && <Icon name="check" />}
+    {status === 'owned' ? 'Owned' : 'Not owned, on your list'}
+  </span>
+);
+
+export function AddChoices({ onPick }: { onPick: (mode: AddMode) => void }) {
+  const choices: [AddMode, Parameters<typeof Icon>[0]['name'], string, string][] = [
+    ['title', 'search', 'Search for a book', 'Type a title or author and pick from the suggestions'],
+    ['shelf', 'shelf', 'Photograph a shelf', 'Adds every spine it can read'],
+    ['file', 'file', 'Import a file', 'Goodreads, StoryGraph, CSV or Excel'],
+    ['text', 'list', 'Paste a list', 'One book on each line'],
+  ];
+  return (
+    <ul class="choices">
+      {choices.map(([mode, icon, title, detail]) => (
+        <li key={mode}>
+          <button onClick={() => onPick(mode)}>
+            <Icon name={icon} />
+            <span>
+              <strong>{title}</strong>
+              <small>{detail}</small>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function LoadMore({ onVisible }: { onVisible: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const observer = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && onVisible(), { rootMargin: '800px' });
+    observer.observe(ref.current!);
+    return () => observer.disconnect();
+  });
+  return <div ref={ref} class="load-more" />;
+}

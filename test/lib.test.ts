@@ -1,0 +1,179 @@
+import 'fake-indexeddb/auto';
+import { describe, expect, it } from 'vitest';
+import { draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
+import { bestPhotoMatches, photoScore, sameBook, SURE } from '../src/lib/match';
+import { LibraryIndex } from '../src/lib/search';
+import { LibraryStore, planAdd } from '../src/lib/store';
+import { distance, toIsbn13 } from '../src/lib/text';
+import type { Book } from '../src/lib/types';
+
+const book = (title: string, author = '', extra: Partial<Book> = {}): Book => ({
+  id: title + author, title, author, status: 'owned', addedAt: '2026-01-01', ...extra,
+});
+
+describe('ISBN', () => {
+  it('reads the forms that exports use', () => {
+    expect(toIsbn13('="0441013597"')).toBe('9780441013593');
+    expect(toIsbn13('978-0-441-01359-3')).toBe('9780441013593');
+    expect(toIsbn13(441013597)).toBe('9780441013593');
+    expect(toIsbn13('080442957X')).toBe('9780804429573');
+  });
+  it('rejects wrong check digits and other text', () => {
+    expect(toIsbn13('9780441013594')).toBeUndefined();
+    expect(toIsbn13('=""')).toBeUndefined();
+    expect(toIsbn13('B00B7NPRY8')).toBeUndefined();
+  });
+});
+
+describe('sameBook', () => {
+  const same = (a: [string, string], b: [string, string]) =>
+    sameBook({ title: a[0], author: a[1] }, { title: b[0], author: b[1] });
+  it('matches editions and spellings', () => {
+    expect(same(['The Hobbit', 'J.R.R. Tolkien'], ['Hobbit', 'Tolkien, J. R. R.'])).toBe(true);
+    expect(same(['Sapiens: A Brief History of Humankind', 'Yuval Noah Harari'], ['Sapiens', 'Yuval Noah Harari'])).toBe(true);
+    expect(same(['Dune (Dune, #1)', 'Frank Herbert'], ['Dune', 'Frank Herbert'])).toBe(true);
+    expect(same(['Les Misérables', 'Victor Hugo'], ['Les Miserables', 'Victor Hugo'])).toBe(true);
+    expect(same(['Good Omens', 'Terry Pratchett, Neil Gaiman'], ['Good Omens', 'Neil Gaiman'])).toBe(true);
+    expect(same(['Dune', ''], ['Dune', 'Frank Herbert'])).toBe(true);
+  });
+  it('keeps different books apart', () => {
+    expect(same(['Dune', 'Frank Herbert'], ['Dune Messiah', 'Frank Herbert'])).toBe(false);
+    expect(same(['Star Wars: Aftermath', 'Chuck Wendig'], ['Star Wars: Bloodline', 'Claudia Gray'])).toBe(false);
+    expect(same(['Saga (Saga, #1)', 'Brian K. Vaughan'], ['Saga (Saga, #2)', 'Brian K. Vaughan'])).toBe(false);
+    expect(same(['It', 'Stephen King'], ['It', 'Stephen Fry'])).toBe(false);
+  });
+});
+
+describe('search', () => {
+  const index = new LibraryIndex([
+    book('The Hobbit', 'J.R.R. Tolkien'), book('Dune', 'Frank Herbert'), book('Dune Messiah', 'Frank Herbert'),
+    book('Children of Dune', 'Frank Herbert'), book('Les Misérables', 'Victor Hugo'),
+    book('Emma', 'Jane Austen', { isbn: '9780141439587' }),
+  ]);
+  const titles = (q: string) => index.search(q).map((b) => b.title);
+  it('puts the exact title first', () => expect(titles('dune')).toEqual(['Dune', 'Dune Messiah', 'Children of Dune']));
+  it('finds by author, part of a word, both together, and without accents', () => {
+    expect(titles('tolk')).toEqual(['The Hobbit']);
+    expect(titles('herbert mess')).toEqual(['Dune Messiah']);
+    expect(titles('miserables')).toEqual(['Les Misérables']);
+  });
+  it('forgives typing mistakes', () => {
+    expect(titles('hobbti')).toEqual(['The Hobbit']);
+    expect(titles('tolkein')).toEqual(['The Hobbit']);
+  });
+  it('finds by ISBN and returns nothing for unknown books', () => {
+    expect(titles('978-0-14-143958-7')).toEqual(['Emma']);
+    expect(titles('neuromancer')).toEqual([]);
+  });
+  it('stays fast with 10,000 books', () => {
+    const big = new LibraryIndex(Array.from({ length: 10_000 }, (_, i) => book(`Volume ${i} of the long story`, `Writer ${i % 700}`)));
+    const start = performance.now();
+    big.search('stroy 9999');
+    expect(performance.now() - start).toBeLessThan(250);
+  });
+  it('counts swapped letters once', () => expect(distance('hobbti', 'hobbit')).toBe(1));
+});
+
+describe('photo matching', () => {
+  const library = [
+    book('The True Confessions of Charlotte Doyle', 'Avi'), book('Dune', 'Frank Herbert'), book('Dune Messiah', 'Frank Herbert'),
+    book('Island of the Blue Dolphins', "Scott O'Dell"), book('It', 'Stephen King'), book('Bread and Roses, Too', 'Katherine Paterson'),
+  ];
+  const top = (text: string) => bestPhotoMatches(text, library)[0];
+  // These strings are what the text reader returned for a real shelf photo.
+  it('matches misread spines', () => {
+    expect(top('AviThe True Confessions of Charlotfe Doyle')?.book.author).toBe('Avi');
+    expect(top("O'Dell Island of the Blue Dolphins YEARLING")!.score).toBeGreaterThan(SURE);
+    expect(top('PATERSON Bread and Roses, Too 7')!.score).toBeGreaterThan(SURE);
+  });
+  it('accepts names cut off at the edge of a spine', () => {
+    expect(photoScore('BACIGAO DROWNED CITIES 811', book('The drowned cities', 'Paolo Bacigalupi'))).toBeGreaterThan(SURE);
+    expect(photoScore('PRAU The PEOPLE of SPARKS 1.8', book('The People of Sparks', 'Jeanne DuPrau'))).toBeGreaterThan(SURE);
+    expect(photoScore('LITTLE BROTHER CORY DOCTO', book('Little Women', 'Louisa May Alcott'))).toBeLessThan(SURE);
+  });
+  it('tells a sequel from the first book', () => {
+    expect(top('FRANK HERBERT DUNE MESSIAH')?.book.title).toBe('Dune Messiah');
+    expect(top('DUNE FRANK HERBERT')?.book.title).toBe('Dune');
+  });
+  it('is not sure about a different book by the same author, or a tiny title', () => {
+    expect(photoScore('PATERSON JIP His Story', library[5]!)).toBeLessThan(SURE);
+    expect(photoScore('IT WAS A DARK NIGHT', library[4]!)).toBeLessThan(SURE);
+  });
+});
+
+describe('imports', () => {
+  it('reads a Goodreads export and keeps unowned books apart', () => {
+    const csv = `Book Id,Title,Author,Author l-f,Additional Authors,ISBN,ISBN13,My Rating,Publisher,Binding,Number of Pages,Year Published,Original Publication Year,Date Read,Date Added,Bookshelves,Bookshelves with positions,Exclusive Shelf,My Review,Spoiler,Private Notes,Read Count,Owned Copies
+1,"Dune (Dune, #1)",Frank Herbert,"Herbert, Frank",,"=""0441013597""","=""9780441013593""",5,Ace,Paperback,604,2005,1965,,2020/01/01,,,read,,,,1,0
+2,Emma,Jane Austen,"Austen, Jane",,"=""""","=""""",0,,,,2003,1815,,2020/01/01,to-read,to-read (#1),to-read,"A review,
+on two lines",,,0,0
+3,Beloved,Toni Morrison,"Morrison, Toni",,"=""""","=""""",0,,,,,1987,,2020/01/01,to-read,to-read (#2),to-read,,,,0,1`;
+    const draft = draftFromTable(parseCsv(csv));
+    expect(draft.source).toBe('goodreads');
+    expect(draft.groups.map((g) => [g.name, g.status, g.books.map((b) => b.title)])).toEqual([
+      ['Marked as owned', 'owned', ['Beloved']],
+      ['Read', 'owned', ['Dune (Dune, #1)']],
+      ['Want to read', 'wanted', ['Emma']],
+    ]);
+    expect(draft.groups[1]!.books[0]).toMatchObject({ isbn: '9780441013593', year: 1965 });
+  });
+  it('reads a StoryGraph export', () => {
+    const csv = `Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Star Rating,Owned?
+Good Omens,"Terry Pratchett, Neil Gaiman",,9780060853983,paperback,read,2024/01/01,,4.5,Yes
+Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
+    const draft = draftFromTable(parseCsv(csv));
+    expect(draft.source).toBe('storygraph');
+    expect(draft.groups.map((g) => [g.name, g.status])).toEqual([['Marked as owned', 'owned'], ['Want to read', 'wanted']]);
+    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983' });
+  });
+  it('reads spreadsheets with and without a heading row', () => {
+    const named = draftFromTable([['Writer', 'Book Title'], ['Le Guin, Ursula K.', 'The Dispossessed'], ['x', '']]);
+    expect(named.groups[0]!.books).toEqual([{ title: 'The Dispossessed', author: 'Ursula K. Le Guin' }]);
+    expect(named.unreadable).toBe(1);
+    const bare = draftFromTable([['Dune', 'Frank Herbert'], ['Emma', 'Jane Austen']]);
+    expect(bare.groups[0]!.books).toHaveLength(2);
+    const swapped = draftFromTable([['Frank Herbert', 'Dune']], { titleColumn: 1, authorColumn: 0 });
+    expect(swapped.groups[0]!.books[0]).toEqual({ title: 'Dune', author: 'Frank Herbert' });
+  });
+  it('reads text lists', () => {
+    const draft = draftFromText('1. Dune by Frank Herbert\n- Emma - Jane Austen\n\n• "Beloved"\n1984 by George Orwell\nDeath by Black Hole\nCatch-22\n9780441013593');
+    expect(draft.groups[0]!.books.map((b) => [b.title, b.author])).toEqual([
+      ['Dune', 'Frank Herbert'], ['Emma', 'Jane Austen'], ['Beloved', ''], ['1984', 'George Orwell'],
+      ['Death', 'Black Hole'], ['Catch-22', ''], ['ISBN 9780441013593', ''],
+    ]);
+  });
+  it('tidies names', () => {
+    expect(tidyAuthor('Tolkien, J.R.R.')).toBe('J.R.R. Tolkien');
+    expect(tidyAuthor('Terry Pratchett, Neil Gaiman')).toBe('Terry Pratchett, Neil Gaiman');
+    expect(tidyAuthor('Martin Luther King, Jr.')).toBe('Martin Luther King, Jr.');
+  });
+  it('restores its own backup', () => {
+    const books = [book('Good Omens', 'Terry Pratchett, Neil Gaiman', { isbn: '9780060853983', year: 1990 }), book('Emma', 'Jane Austen', { status: 'wanted' })];
+    const draft = draftFromTable(parseCsv(toCsv(books)));
+    expect(draft.source).toBe('library');
+    expect(draft.groups.map((g) => [g.status, g.books[0]!.title])).toEqual([['owned', 'Good Omens'], ['wanted', 'Emma']]);
+    expect(draft.groups[0]!.books[0]).toEqual({ title: 'Good Omens', author: 'Terry Pratchett, Neil Gaiman', isbn: '9780060853983', year: 1990 });
+  });
+});
+
+describe('store', () => {
+  it('skips duplicates and moves wanted books to owned', async () => {
+    const store = await LibraryStore.open('test');
+    await store.add([{ title: 'Emma', author: 'Jane Austen', status: 'wanted' }, { title: 'Dune', author: 'Frank Herbert', status: 'owned' }]);
+    const again = await store.add([
+      { title: 'Emma', author: 'Austen, Jane', status: 'owned' }, { title: 'Dune', author: 'Frank Herbert', status: 'wanted' },
+      { title: 'Beloved', author: 'Toni Morrison', status: 'owned' }, { title: 'Beloved', author: 'Toni Morrison', status: 'owned' },
+    ]);
+    expect([again.added.length, again.promoted.length, again.skipped]).toEqual([1, 1, 2]);
+    const all = await store.all();
+    expect(all.map((b) => [b.title, b.status]).sort()).toEqual([['Beloved', 'owned'], ['Dune', 'owned'], ['Emma', 'owned']]);
+    await store.remove([all[0]!.id]);
+    expect(await store.all()).toHaveLength(2);
+  });
+  it('plans a 5,000 book import quickly', () => {
+    const list = Array.from({ length: 5000 }, (_, i) => ({ title: `Book ${i}`, author: `Writer ${i}`, status: 'owned' as const }));
+    const start = performance.now();
+    expect(planAdd([], list).added).toHaveLength(5000);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});

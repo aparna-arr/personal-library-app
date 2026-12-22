@@ -1,0 +1,142 @@
+import { useEffect, useState } from 'preact/hooks';
+import { checkBook, loadPhoto, type CheckResult } from '../lib/photo';
+import type { AddResult } from '../lib/store';
+import type { Book, BookInfo, NewBook } from '../lib/types';
+import { BookText, Cover, Icon, PhotoButton, Progress, readingLabel, Sheet } from './parts';
+
+interface Props {
+  file: File;
+  books: Book[];
+  onAdd: (b: NewBook[]) => Promise<AddResult>;
+  onClose: () => void;
+  onRetry: (f: File) => void;
+  onSearch: (q: string) => void;
+}
+
+export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: Props) {
+  const [result, setResult] = useState<CheckResult>();
+  const [error, setError] = useState('');
+  const [progress, setProgress] = useState<{ label: string; fraction?: number }>({ label: 'Looking at your photo' });
+  const [preview] = useState(() => URL.createObjectURL(file));
+
+  useEffect(() => {
+    const stop = new AbortController();
+    (async () => {
+      try {
+        const photo = await loadPhoto(file, 1600);
+        const r = await checkBook(photo, books, (stage, fraction) => setProgress({ label: readingLabel(stage), fraction }), stop.signal);
+        if (!stop.signal.aborted) setResult(r);
+      } catch (e) {
+        if (!stop.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => {
+      stop.abort();
+      URL.revokeObjectURL(preview);
+    };
+  }, []);
+
+  const add = async (book: BookInfo, status: NewBook['status']) => {
+    await onAdd([{ ...book, status }]);
+    onClose();
+  };
+
+  return (
+    <Sheet title="Check a book" onClose={onClose}>
+      {!result && !error && (
+        <>
+          <img class="preview" src={preview} alt="Your photo" />
+          <Progress {...progress} />
+        </>
+      )}
+      {error && <Verdict kind="unknown" title="That did not work" detail={error} />}
+      {result?.kind === 'match' && (
+        <>
+          <Verdict
+            kind={result.book.status}
+            title={result.book.status === 'owned' ? 'You own this' : 'You do not own this yet'}
+            detail={result.book.status === 'owned' ? 'It is already in your library.' : 'It is on your want to read list.'}
+          />
+          <div class="book still"><Cover book={result.book} /><BookText book={result.book} /></div>
+          {result.book.status === 'wanted' && (
+            <button class="primary wide" onClick={() => add(result.book, 'owned')}>I bought it</button>
+          )}
+        </>
+      )}
+      {result?.kind === 'maybe' && (
+        <>
+          <Verdict kind="unknown" title="It might be one of these" detail="They are in your library, but the photo does not settle which one it is." />
+          <ul class="books">
+            {result.books.map((b) => (
+              <li key={b.id}>
+                <div class="book still">
+                  <Cover book={b} />
+                  <BookText book={b} />
+                  <span class={`badge ${b.status}`}>{b.status === 'owned' ? 'Owned' : 'Not owned'}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {result?.kind === 'absent' && (
+        <>
+          <Verdict kind="absent" title="Not in your library" detail="The photo looks like this book." />
+          <div class="book still"><Cover book={result.book} /><BookText book={result.book} year /></div>
+          <div class="row">
+            <button class="secondary" onClick={() => add(result.book, 'wanted')}>Want to read</button>
+            <button class="primary" onClick={() => add(result.book, 'owned')}>I own it</button>
+          </div>
+        </>
+      )}
+      {result?.kind === 'unknown' && (
+        <>
+          <Verdict
+            kind="unknown"
+            title="No clear match"
+            detail={
+              result.text
+                ? `Nothing in your library matches the words in this photo for certain${result.offline ? ', and Open Library could not be reached' : ''}. Check the words below.`
+                : 'There were no readable words in this photo. Move closer and hold the phone steady.'
+            }
+          />
+          {result.text && <SearchText text={result.text} onSearch={onSearch} />}
+        </>
+      )}
+      {(result || error) && (
+        <PhotoButton class="secondary wide" camera onPhoto={onRetry}>
+          <Icon name="camera" /> Check another book
+        </PhotoButton>
+      )}
+    </Sheet>
+  );
+}
+
+const Verdict = ({ kind, title, detail }: { kind: 'owned' | 'wanted' | 'absent' | 'unknown'; title: string; detail: string }) => (
+  <div class={`verdict ${kind}`} role="status">
+    {kind === 'owned' && <Icon name="check" />}
+    <div>
+      <strong>{title}</strong>
+      <p>{detail}</p>
+    </div>
+  </div>
+);
+
+function SearchText({ text, onSearch }: { text: string; onSearch: (q: string) => void }) {
+  const [value, setValue] = useState(text);
+  return (
+    <form
+      class="row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSearch(value);
+      }}
+    >
+      <label class="field grow">
+        Words in the photo
+        <input value={value} onInput={(e) => setValue(e.currentTarget.value)} />
+      </label>
+      <button class="primary">Search</button>
+    </form>
+  );
+}
