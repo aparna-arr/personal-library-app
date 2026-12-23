@@ -151,7 +151,7 @@ await step('keeps the library after a reload and saves a backup', async () => {
   await button('Owned 5').waitFor();
   await button('Backup and settings').click();
   await shot('8-settings');
-  const [file] = await Promise.all([page.waitForEvent('download'), button('Save 6 books as CSV').click()]);
+  const [file] = await Promise.all([page.waitForEvent('download'), button('Save a backup of 6 books').click()]);
   assert.match(file.suggestedFilename(), /^my-library-.*\.csv$/);
   await button('Close').click();
 });

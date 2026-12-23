@@ -1,4 +1,4 @@
-import { sameBook } from './match';
+import { maybeSameBook, sameBook } from './match';
 import { looksLikeName, withoutArticle, words } from './text';
 import type { AuthorLookup, BookInfo } from './types';
 
@@ -19,8 +19,9 @@ export function splitAtComma(title: string): { title: string; author: string } |
 /** Decides who wrote a book known only by its title. */
 export function chooseAuthor(title: string, found: Edition[]): AuthorLookup {
   const byAuthor = new Map<string, Edition>();
+  const wanted = { title, author: '' };
   for (const book of found) {
-    if (!book.author || !sameBook({ title, author: '' }, { title: book.title, author: '' })) continue;
+    if (!book.author || !(sameBook(wanted, { title: book.title, author: '' }) || maybeSameBook(wanted, { title: book.title, author: '' }))) continue;
     const name = words(book.author.split(',')[0]!).join(' ');
     const known = byAuthor.get(name);
     if (known) known.editions += book.editions;

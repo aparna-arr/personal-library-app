@@ -23,9 +23,9 @@ export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; 
       <section class="setting">
         <h3>Back up your library</h3>
         <p>
-          Your library is saved only {IN_APK ? 'in this app on this phone' : 'in this browser on this device'}. Save a copy now and then. To restore it, or to move it to another device, import the file there.
+          Your library is saved only {IN_APK ? 'in this app on this phone' : 'in this browser on this device'}. Save a copy now and then. To restore it, or to move it to another device, import the file there. It is a CSV file, which Excel can open too.
         </p>
-        <button class="primary" disabled={!books.length} onClick={download}>Save {plural(books.length, 'book')} as CSV</button>
+        <button class="primary" disabled={!books.length} onClick={download}>Save a backup of {plural(books.length, 'book')}</button>
       </section>
       {!IN_APK && (
         <section class="setting">
@@ -47,6 +47,7 @@ export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; 
           Photos are read on this device and never uploaded. To look up new books and covers, the app sends the title, author or ISBN to <a href="https://openlibrary.org" target="_blank" rel="noreferrer">Open Library</a>.
         </p>
       </section>
+      {window.AndroidApp?.version && <p class="hint">Version {window.AndroidApp.version()}</p>}
       {books.length > 0 && (
         <section class="setting">
           <h3>Start again</h3>

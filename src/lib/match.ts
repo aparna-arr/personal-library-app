@@ -5,45 +5,83 @@ interface TitleParts {
   main: string;
   full: string;
   hasSubtitle: boolean;
-  /** The number in "(Discworld, #3)". */
+  /** The number in "(Discworld, #3)" or "(A Song of Ice and Fire, Book 1)". */
   series?: string;
 }
 
 /** "(40th Anniversary Edition)" says which printing it is, not which book. */
-const EDITION = /\([^)]*\b(edition|anniversary|deluxe|paperback|hardcover|illustrated|reprint|classics|tie-in|unabridged)\b[^)]*\)/gi;
+/** ": A Novel" is often left out. */
+const KIND = /\s*[:;–—-]\s*(an?|the) ((?!graphic|comic)\p{L}+ )?(novel|novella|memoir|thriller|mystery|romance|biography|autobiography)$/iu;
+const EDITION = /[([][^)\]]*\b(edition|anniversary|deluxe|paperback|hardcover|illustrated|annotated|reprint|classics|tie-in|unabridged|kindle|audiobook)\b[^)\]]*[)\]]/gi;
+const SERIES = /\(([^)]*?)[\s,]*(?:#|\bbook\s|\bvol(?:ume)?\b\.?)\s*([\d.]+)[^)]*\)/i;
 
 function titleParts(title: string): TitleParts {
-  const series = title.match(/\([^)]*#\s*([\d.]+)[^)]*\)/)?.[1];
+  const [, seriesName = '', series] = title.match(SERIES) ?? [];
   const bare =
     title
-      .replace(/\([^)]*#[^)]*\)/g, ' ')
+      .replace(new RegExp(SERIES, 'gi'), ' ')
       .replace(EDITION, ' ')
+      // "Frankenstein; or, The Modern Prometheus"
+      .replace(/;\s*or\b.*/i, ' ')
       .trim()
+      .replace(KIND, '')
       .replace(/^(.+), (the|an?)$/i, '$2 $1') || title;
   const cut = bare.search(/[:;]\s|\s[-–—]\s/);
   const clean = (s: string) => withDigits(withoutArticle(words(s)).map((w) => (w === 'volume' ? 'vol' : w))).join(' ');
   const main = clean(cut > 0 ? bare.slice(0, cut) : bare);
-  const full = clean(bare);
-  return { main: main || full, full, hasSubtitle: cut > 0 && main !== full, series };
+  let full = clean(bare);
+  // The volumes of a series that all have its name: "Saga (Saga, #2)" is not "Saga".
+  if (series && Number(series) !== 1 && clean(seriesName) === full) full += ` vol ${series}`;
+  return { main: main || full, full, hasSubtitle: cut > 0 && main !== full, ...(series && { series }) };
 }
 
-/** The last word of each name, whether written "Ursula K. Le Guin" or "Le Guin, Ursula K.". */
-function surnames(author: string): { last: Set<string>; all: Set<string> } {
-  const last = new Set<string>();
-  for (const name of author.split(/[;,&]|\band\b/i)) {
-    const w = words(name).filter((t) => t.length > 1 && !/^(jr|sr|ii|iii|phd|md)$/.test(t));
-    if (w.length) last.add(w[w.length - 1]!);
-  }
-  return { last, all: new Set(words(author)) };
+interface Name {
+  given: string;
+  last: string;
+  /** Every word, in alphabetical order, because "Liu Cixin" is also written "Cixin Liu". */
+  all: string;
+  joined: string;
 }
 
-function sameAuthor(a: string, b: string): boolean {
-  if (!a.trim() || !b.trim()) return true;
-  if (normalize(a) === normalize(b)) return true;
-  const x = surnames(a);
-  const y = surnames(b);
-  const sharedNames = [...x.all].filter((t) => t.length > 1 && y.all.has(t));
-  return sharedNames.some((t) => x.last.has(t) && y.last.has(t));
+const SUFFIX = /^(jr|sr|ii|iii|phd|md|dr)$/;
+
+/** Splits "Terry Pratchett, Neil Gaiman" into people, and reads "Le Guin, Ursula K." as one. */
+function people(author: string): Name[] {
+  const read = (name: string): Name[] => {
+    const w = words(name).filter((t) => !SUFFIX.test(t));
+    if (!w.length) return [];
+    return [{ given: w.length > 1 ? w[0]! : '', last: w[w.length - 1]!, all: [...w].sort().join(' '), joined: w.join('') }];
+  };
+  const parts = author.split(',').map((p) => p.trim()).filter(Boolean);
+  const oneName = parts.length === 2 && !/[;&]|\sand\s/i.test(author) && (words(parts[1]!).length === 1 || words(parts[0]!).length === 1 || /\b\p{L}\.?$/u.test(parts[1]!));
+  // "Homer, Emily Wilson" looks the same as "Tolkien, John Ronald", so keep both readings.
+  return [...(oneName ? read(`${parts[1]} ${parts[0]}`) : []), ...author.split(/[;,&]|\band\b/i).flatMap((n) => (oneName && words(n).length === 1 ? [] : read(n)))];
+}
+
+/** Whether "J." or "Jo" can stand for "Joanne", and "Fyodor" for "Feodor". */
+const sameGiven = (a: string, b: string) =>
+  !a || !b || (a[0] === b[0] && (a.startsWith(b) || b.startsWith(a) || distance(a, b, 2) <= Math.min(2, Math.floor(Math.max(a.length, b.length) / 3))));
+
+const samePerson = (a: Name, b: Name) =>
+  a.all === b.all ||
+  a.joined === b.joined ||
+  (sameGiven(a.given, b.given) &&
+    (a.last === b.last ||
+      (a.last.length >= 6 && b.last.length >= 6 && !!a.given && !!b.given && distance(a.last, b.last, 1) <= 1) ||
+      // "LeGuin" and "Le Guin"
+      (a.last.length >= 5 && b.joined.endsWith(a.last)) ||
+      (b.last.length >= 5 && a.joined.endsWith(b.last))));
+
+const LATIN = /\p{Script=Latin}/u;
+export const sameScript = (a: string, b: string) => LATIN.test(a) === LATIN.test(b);
+
+/** Whether two books can be by the same person. A missing author fits anyone. */
+export function sameAuthor(a: string, b: string): boolean {
+  if (!a.trim() || !b.trim() || normalize(a) === normalize(b)) return true;
+  // "Фёдор Достоевский" cannot be compared with "Fyodor Dostoevsky", so do not call them different.
+  if (!sameScript(a, b)) return true;
+  const others = people(b);
+  return people(a).some((x) => others.some((y) => samePerson(x, y)));
 }
 
 const names = (b: BookInfo) => (b.author && b.also ? `${b.author}, ${b.also}` : b.author);
@@ -53,12 +91,23 @@ export function sameBook(a: BookInfo, b: BookInfo): boolean {
   if (a.isbn && a.isbn === b.isbn) return true;
   const x = titleParts(a.title);
   const y = titleParts(b.title);
-  if (!x.full || !y.full) return false;
-  if (x.series && y.series && x.series !== y.series) return false;
-  // "Sapiens" is "Sapiens: A Brief History", but "Star Wars: Aftermath" is not "Star Wars: Bloodline".
-  const titlesMatch =
-    x.full === y.full || (x.hasSubtitle !== y.hasSubtitle && x.main === y.main);
-  return titlesMatch && sameAuthor(names(a), names(b));
+  if (!x.full || x.full !== y.full || (x.series && y.series && x.series !== y.series)) return false;
+  return sameAuthor(names(a), names(b));
+}
+
+/** Words after the ":" that announce another book, not a longer name for the same one. */
+const ANOTHER = /\b(graphic|comics?|manga|vol|volume|book \d+|part \d+|companion|guide|workbook|journal|cookbook|colou?ring|untold|sequel|prequel|omnibus|box(ed)? set)\b/i;
+
+/**
+ * Whether two records may be the same work, which only the person can tell: "Sapiens" is "Sapiens: A Brief History",
+ * but "Mistborn" is not "Mistborn: Secret History".
+ */
+export function maybeSameBook(a: BookInfo, b: BookInfo): boolean {
+  const x = titleParts(a.title);
+  const y = titleParts(b.title);
+  if (x.hasSubtitle === y.hasSubtitle || !x.main || x.main !== y.main || (x.series && y.series && x.series !== y.series)) return false;
+  const long = x.hasSubtitle ? x : y;
+  return !ANOTHER.test(long.full.slice(long.main.length)) && sameAuthor(names(a), names(b));
 }
 
 /** Finds copies of a book quickly in a large list. */
@@ -78,9 +127,24 @@ export class DuplicateFinder<T extends BookInfo> {
     else this.byTitle.set(key, [book]);
   }
 
-  find(book: BookInfo): T | undefined {
+  /** Puts the new details of a book in place of the old ones. */
+  replace(old: T, book: T) {
+    const list = this.byTitle.get(titleParts(old.title).main);
+    if (list?.includes(old)) list.splice(list.indexOf(old), 1);
+    this.add(book);
+  }
+
+  find(book: BookInfo, except?: ReadonlySet<T>): T | undefined {
     const byIsbn = book.isbn ? this.byIsbn.get(book.isbn) : undefined;
-    return byIsbn ?? this.byTitle.get(titleParts(book.title).main)?.find((b) => sameBook(b, book));
+    if (byIsbn && !except?.has(byIsbn)) return byIsbn;
+    const same = this.byTitle.get(titleParts(book.title).main)?.filter((b) => sameBook(b, book) && !except?.has(b));
+    // A copy with an author says more than one without.
+    return same?.find((b) => b.author) ?? same?.[0];
+  }
+
+  /** A book with a longer or shorter title that may be this one. */
+  findMaybe(book: BookInfo): T | undefined {
+    return this.byTitle.get(titleParts(book.title).main)?.find((b) => maybeSameBook(b, book));
   }
 }
 
@@ -113,10 +177,10 @@ export function photoScore(text: string, book: BookInfo): number {
   const { main } = titleParts(book.title);
   const titleWords = main.split(' ');
   const title = joined.includes(titleWords.join('')) && main.length >= 6 ? 1 : cover(titleWords);
-  const { last } = surnames(book.author);
+  const last = people(book.author).map((p) => p.last).filter((w) => w.length > 1);
   // Names are often cut off at the edge of a spine: "Docto" for Doctorow, "Prau" for DuPrau.
   const cutOff = (w: string) => seen.some((s) => s.length >= 4 && (w.endsWith(s) || (s.length >= 5 && w.startsWith(s.slice(0, 5)))));
-  const author = Math.max(0, ...[...last].map((w) => found(w) || (cutOff(w) ? 0.7 : 0)));
+  const author = Math.max(0, ...last.map((w) => found(w) || (cutOff(w) ? 0.7 : 0)));
   // A short title alone ("It", "Emma") proves little without the author.
   const strong = main.replace(/ /g, '').length >= 10 && titleWords.length >= 2;
   // Text that neither title nor author explains suggests a different, longer title.
@@ -148,15 +212,66 @@ export function withoutTaglines(lines: CoverLine[]): CoverLine[] {
   });
 }
 
-/** Whether the largest words on a cover are all accounted for. If not, it is another book, such as "Foundation and Empire". */
-export function explainsCover(lines: CoverLine[], book: BookInfo): boolean {
+/** Words that publishers print on covers and spines, which say nothing about which book it is. */
+const PRINT = new RegExp(
+  `^(${[
+    'novels? books? stories story memoir classics? edition volume vol modern library press fiction nonfiction new york times million copies sold number bestsell\\w* best selling seller film movie tv series season \\d+th anniversary',
+    'heartbreaking brilliant stunning gripping unputdownable masterpiece extraordinary beautiful funny winner winning award prize shortlisted longlisted',
+    'penguin vintage puffin picador harper\\w* collins scholastic signet bantam oxford cambridge tor ace orbit faber bloomsbury del rey knopf doubleday random house hachette macmillan simon schuster little brown gollancz orion hodder stoughton headline virago anchor riverhead viking ballantine berkley daw avon norton grove farrar straus giroux dover everyman wordsworth usborne walker abacus arrow corgi granta canongate mariner dutton putnam crown scribner atria celadon tinder pan yearling newbery',
+    '\\d',
+  ].join(' ').split(' ').join('|')})$`,
+);
+
+/** The volume that some text names, as in "Vol. 7", "Book Two" or "#3". */
+const volumeOf = (text: string) => Number(withDigits(words(text.replace(/#\s*(?=\d)/g, ' vol '))).join(' ').match(/\b(?:vol|volume|book|part)\s(\d{1,3})\b/)?.[1]) || undefined;
+
+const content = (text: string) => withDigits(words(text)).filter((w) => w.length > 2 && !SMALL_WORDS.has(w) && !PRINT.test(w));
+
+/** Tells which words on a cover belong to a book. */
+function wordsOf(book: BookInfo) {
+  const title = [...withDigits(words(book.title)), ...words(book.title)];
+  const known = [...title, ...words(names(book))];
+  const joined = [...words(book.title), ...words(names(book))].join('');
+  const isKnown = (w: string, list = known) =>
+    list.some((k) => distance(w, k, 2) <= typosAllowed(w.length)) || joined.includes(w) || list.some((k) => k.length >= 5 && w.includes(k) && joined.includes(k) && w.length > 9);
+  return { title, isKnown };
+}
+
+/**
+ * Whether the words on a cover fit a book. If not, it is another one, such as "Foundation and Empire". On a spine, a
+ * line of its own is often the publisher, so only lines with words of the title count.
+ */
+export function explainsCover(lines: CoverLine[], book: BookInfo, spine = false): boolean {
   const largest = Math.max(...lines.map((l) => l.size));
-  const known = [...withDigits(words(book.title)), ...words(book.title), ...words(names(book))];
-  const joined = [...words(book.title), ...words(book.author)].join('');
-  const ignore = /^(novel|book|stories|classics?|edition|penguin|vintage|volume|vol|\d)$/;
-  return withDigits(words(lines.filter((l) => l.size >= largest * 0.6).map((l) => l.text).join(' ')))
-    .filter((w) => w.length > 2 && !SMALL_WORDS.has(w) && !ignore.test(w))
-    .every((w) => known.some((k) => distance(w, k, 2) <= typosAllowed(w.length)) || joined.includes(w) || known.some((k) => k.length >= 5 && w.includes(k) && joined.includes(k) && w.length > 9));
+  const { title, isKnown } = wordsOf(book);
+
+  const volume = volumeOf(lines.map((l) => l.text).join(' '));
+  const own = volumeOf(book.title);
+  if (volume && volume !== (own ?? 1)) return false;
+  // "ONE PIECE 7" names a volume too: the title with a number after it.
+  const numbered = (text: string) => {
+    const [, before = '', n] = withDigits(words(text)).join(' ').match(/^(.+) (\d{1,3})$/) ?? [];
+    return !!n && Number(n) !== own && content(before).length > 0 && content(before).every((w) => isKnown(w, title));
+  };
+  if (own && lines.some((l) => numbered(l.text))) return false;
+
+  return lines.every((l) => {
+    const list = content(l.text);
+    if (list.every((w) => isKnown(w))) return true;
+    if (!spine && l.size >= largest * 0.6) return false;
+    // "The Annotated Hobbit", in any size. A longer line is a sentence about the book.
+    return !(list.some((w) => title.includes(w)) && list.length <= 6);
+  });
+}
+
+/** A short line on a cover that the book does not explain. It may be praise, or the rest of a title such as "MESSIAH". */
+export function strangeLine(lines: CoverLine[], book: BookInfo): string | undefined {
+  const largest = Math.max(...lines.map((l) => l.size));
+  const { isKnown } = wordsOf(book);
+  return lines.find((l) => {
+    const list = content(l.text);
+    return l.size >= largest * 0.33 && list.length <= 3 && list.some((w) => !isKnown(w));
+  })?.text;
 }
 
 /** Enough to say "this is it". */

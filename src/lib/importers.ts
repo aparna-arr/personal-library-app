@@ -4,7 +4,7 @@ import { readXls, XlsError } from './xls';
 import { booksFromCalibreCatalog, booksFromCalibreDb, isCalibreCatalog } from './calibre';
 import Papa from 'papaparse';
 import { toIsbn13, toTimestamp, words, looksLikeName } from './text';
-import type { NewBook, Status } from './types';
+import type { Book, NewBook, Status } from './types';
 
 export type Source = 'goodreads' | 'storygraph' | 'library' | 'calibre' | 'table' | 'text';
 export type Table = string[][];
@@ -27,13 +27,14 @@ export interface ImportDraft {
 
 const NAMES = {
   title: ['title', 'book title', 'book', 'name', 'book name', 'titles', 'books', '书名', '書名', 'タイトル', 'название', 'название книги', 'книга'],
-  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'creator', 'creators', 'author s name', '作者', '著者', 'автор', 'авторы'],
+  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'written by', 'book author', 'creator', 'creators', 'author s name', '作者', '著者', 'автор', 'авторы'],
   isbn: ['isbn13', 'isbn 13', 'isbn', 'isbn uid', 'isbn10', 'isbn 10', 'ean', 'ean isbn13'],
   year: ['original publication year', 'year published', 'year', 'publication year', 'published', 'first published'],
   also: ['additional authors', 'co authors', 'coauthors', 'other authors'],
   series: ['series', 'series name', 'series title'],
   volume: ['vol', 'volume', 'vol no', 'volume number', 'series index', 'series number', 'number in series', 'book number', 'issue', 'issue number'],
-  status: ['status', 'state', 'shelf', 'list', 'own status'],
+  status: ['status', 'state', 'shelf', 'list', 'own status', 'ownership', 'reading status', 'read status', 'collections'],
+  wanted: ['wishlist', 'wish list', 'want', 'wanted', 'want to read', 'to read', 'to buy', 'tbr'],
   added: ['date added', 'added', 'added on', 'date acquired', 'date bought', 'purchase date'],
   firstName: ['author first name', 'author first', 'first name', 'author given name'],
   lastName: ['author last name', 'author last', 'last name', 'surname', 'author surname'],
@@ -70,6 +71,10 @@ const toYear = (s: string) => {
   const y = Number(s.match(/-?\d{3,4}/)?.[0]);
   return y && y <= new Date().getFullYear() + 5 ? y : undefined;
 };
+
+/** What people write in a column such as "Owned" or "Wishlist". Anything else, such as "Kindle" or "2 copies", means yes. */
+const NO = /^(|n|no|not?\b.*|none|never|n\/?a|false|0|nein|nicht\b.*|non|wish.*|want.*|to.?(buy|get|read)|sold|gone|gave.*|given.*|donated|borrowed.*|library.*|(on )?loan.*|lost|unowned|[-–—✗✘x]?\s*\?|[-–—✗✘])$/i;
+const saysYes = (cell: string | undefined) => !NO.test(cell?.trim() ?? '');
 
 /** "Le Guin, Ursula K." becomes "Ursula K. Le Guin". Lists of names are left alone. */
 export function tidyAuthor(author: string): string {
@@ -142,6 +147,7 @@ function rejoin(row: string[], width: number, title: number, delimiter: string):
   return cells;
 }
 
+const OWNED_SHELF = /^(i-)?own(ed)?(-|$)/i;
 const SHELF_NAMES: Record<string, string> = {
   read: 'Read',
   'to-read': 'Want to read',
@@ -234,7 +240,7 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   if (has('title') && has('exclusive shelf')) {
     return shelved('goodreads', rows, columns, false, (row) => ({
       shelf: row[at('exclusive shelf')]?.trim() || 'read',
-      owned: Number(row[at('owned copies')] ?? 0) > 0,
+      owned: Number(row[at('owned copies')] ?? 0) > 0 || (row[at('bookshelves')] ?? '').split(',').some((s) => OWNED_SHELF.test(s.trim())),
     }));
   }
   if (has('title') && has('read status')) {
@@ -246,8 +252,9 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   }
   if (has('title') && has('author') && has('library status')) {
     // A backup guards cells that Excel would take for a formula.
-    const plain = rows.slice(1).map((r) => r.map((c) => c.replace(/^'(?=[=+\-@])/, '')));
+    const plain = rows.slice(1).map((r) => r.map((c) => c.replace(/^'(?='*[=+\-@])/, '')));
     const { good, unreadable } = split(readRows(plain, columns, true));
+    for (const r of good) Object.assign(r.book, readDetails(r.row[at('app details')]));
     const isWanted = (r: { row: string[] }) => /want/i.test(r.row[at('library status')] ?? '');
     return {
       source: 'library',
@@ -301,12 +308,13 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   }
   // A column that says which books are owned must not be ignored: "no" is not a book on the shelf.
   const [ownedColumn] = findColumns(header, NAMES.owned);
-  const isOwned = (r: ReadRow) => ownedColumn === undefined || /^(y|yes|true|x|✓|✔|owned|[1-9]\d*)$/i.test(r.row[ownedColumn]?.trim() ?? '');
+  const isOwned = (r: ReadRow) => ownedColumn === undefined || saysYes(r.row[ownedColumn]);
   // So must one that says what became of a book.
+  const [wantedColumn] = findColumns(header, NAMES.wanted);
   const [statusColumn] = findColumns(header, NAMES.status);
   const state = (r: ReadRow) => (statusColumn === undefined ? '' : (r.row[statusColumn] ?? ''));
-  const isGone = (r: ReadRow) => /\b(sold|gave|given|donated|discarded|lost|returned|borrowed)\b/i.test(state(r));
-  const isWanted = (r: ReadRow) => !isGone(r) && /\b(wish\w*|want\w*|to.?(read|buy|get)|tbr|not owned|do not own|don'?t own|need)\b/i.test(state(r));
+  const isGone = (r: ReadRow) => /\b(sold|gave|given|donated|discarded|lost|returned|borrowed|verkauft|verschenkt)\b/i.test(state(r));
+  const isWanted = (r: ReadRow) => !isGone(r) && (ownedColumn === undefined || !isOwned(r)) && ((wantedColumn !== undefined && (saysYes(r.row[wantedColumn]) || /^(wish|want|to.?(buy|get|read))/i.test(r.row[wantedColumn]!.trim()))) || /\b(wish\w*|want\w*|to.?(read|buy|get)|tbr|not owned|unowned|do not own|don'?t own|need|wunsch\w*|nicht vorhanden)\b/i.test(state(r)));
   const kept = good.filter((r) => !isGone(r) && !isWanted(r));
   const books = (list: ReadRow[]) => list.map((r) => r.book);
   const others = books(kept.filter((r) => !isOwned(r)));
@@ -398,6 +406,8 @@ export function nameVolumes(list: { title: string; series: string; volume: strin
   });
 }
 
+const HEADING = /^(\p{L}|.*:|(my |the )?(adult |ya |young adult |children'?s |classic |modern |historical |contemporary )?(fiction|non.?fiction|novels?|poetry|poems|drama|plays|history|biograph(y|ies)|memoirs?|fantasy|sci.?fi|science( fiction)?|crime|mystery|mysteries|thrillers?|horror|romance|classics|comics|graphic novels|manga|cooking|cookbooks?|travel|art|philosophy|religion|psychology|self.?help|business|reference|children'?s books|kids|young adult|ya|humou?r|essays|short stories|other|misc(ellaneous)?|(living |bed)room|office|shelf \w+|box \w+)( books)?)$/iu;
+
 /** Separates books from what else people keep in a list: section headings, totals and repeated column names. */
 function sortOut(read: ReadRow[], header: string[], titleColumn: number, authorColumn: number) {
   const cell = (r: ReadRow, column: number) => key(r.row[column] ?? '');
@@ -427,11 +437,11 @@ function sortOut(read: ReadRow[], header: string[], titleColumn: number, authorC
   const isTotal = (r: ReadRow) =>
     (/^(grand |sub ?)?totals?$/i.test(r.book.author) && !/\p{L}/u.test(r.book.title)) ||
     (    /^((grand |sub ?)?totals?|count|(number|count) of books)\b[^a-z]*(books?|titles?)?[^a-z]*$/i.test(r.book.title) && !/\p{L}/u.test(r.book.author));
-  // Where nearly every row has an author, a line with only a title is a heading such as "FICTION".
+  // Where nearly every row has an author, a line such as "FICTION" or "Poetry" is a heading. Any other line is a book without an author.
   const alone = good.filter((r) => !r.book.author && filledCells(r.row) === 1);
   const loud = (r: ReadRow) => /\p{Lu}{4}/u.test(r.book.title) && r.book.title === r.book.title.toUpperCase();
   const shouted = good.filter(loud).length < good.length * 0.5 ? alone.filter(loud) : [];
-  const headings = new Set(authorColumn < 0 ? [] : shouted.length ? shouted : alone.length <= good.length * 0.3 ? alone : []);
+  const headings = new Set(authorColumn < 0 ? [] : [...shouted, ...alone.filter((r) => HEADING.test(r.book.title.trim()))]);
   const isBook = (r: ReadRow) => !isTotal(r) && !headings.has(r);
   return { good: good.filter(isBook), notBooks: good.filter((r) => !isBook(r)), unreadable: unreadable + unused };
 }
@@ -455,7 +465,7 @@ function shelved(
     }
     let group = shelves.get(shelf);
     if (!group) {
-      group = { name: shelfName(shelf), status: shelf === 'to-read' ? 'wanted' : 'owned', books: [] };
+      group = { name: shelfName(shelf), status: OWNED_SHELF.test(shelf) ? 'owned' : /^to-read$|\b(wish\w*|want|to-?buy|to-?get|tbr)\b/i.test(shelf) ? 'wanted' : /^(sold|(gave|given)-away|donated|borrowed|(from-)?(the-)?library(-books?|-loans?)?|unowned|not-owned)$/i.test(shelf) ? 'skip' : 'owned', books: [] };
       shelves.set(shelf, group);
     }
     group.books.push(book);
@@ -481,10 +491,13 @@ function bookFromLine(raw: string, how: { commas?: boolean; authorFirst?: boolea
 
   const tab = line.match(/^(.+?)\t+(.+)$/);
   if (tab) return make(tab[1]!, tab[2]!);
+  if (/^(https?:\/\/|www\.)\S+$/i.test(line)) return undefined;
   const dash = line.match(/^(.+)\s+[-–—|/]\s+(.+)$/);
   const by = line.match(/^(.+)\s+by\s+(\p{Lu}.*)$/u);
   // "Tolkien, J.R.R. - The Silmarillion"
   if (dash && (how.authorFirst || /^\p{Lu}[\p{L}'’ -]+, (\p{Lu}\.\s?)+$/u.test(dash[1]!))) return make(dash[2]!, dash[1]!);
+  // "Morrison, Toni - Sula"
+  if (dash && /^\p{Lu}[\p{L}'’-]+( \p{Lu}[\p{L}'’-]+)?, \p{Lu}[\p{L}.]*( \p{Lu}\.?)*$/u.test(dash[1]!) && !looksLikeName(unquote(dash[2]!))) return make(dash[2]!, dash[1]!);
   if (dash && looksLikeName(unquote(dash[2]!))) return make(dash[1]!, dash[2]!);
   if (by && !NOT_BY.test(unquote(by[2]!)) && !/\s[-–—|/]\s/.test(by[2]!)) return make(by[1]!, by[2]!);
   if (dash) return make(dash[1]!, dash[2]!);
@@ -609,13 +622,38 @@ function tableFromMarkup(text: string): Table {
   return tables.sort((a, b) => b.length - a.length)[0] ?? [];
 }
 
+/** What a backup keeps besides the usual columns, so that a restored library behaves like the old one. */
+function readDetails(cell: string | undefined): Partial<NewBook> {
+  try {
+    const { calibre, coverId, statusChosen, authorChecked } = JSON.parse(cell || '{}') as Record<string, unknown>;
+    const link = calibre as NewBook['calibre'];
+    return {
+      ...(typeof link?.id === 'string' && typeof link.seen?.title === 'string' && { calibre: link }),
+      ...(typeof coverId === 'number' && { coverId }),
+      ...(statusChosen === true && { statusChosen }),
+      ...(authorChecked === true && { authorLookup: { state: 'checked', options: [] } }),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function details(b: Partial<Book>): string {
+  const kept = {
+    ...(b.calibre && { calibre: b.calibre }),
+    ...(b.coverId && { coverId: b.coverId }),
+    ...(b.statusChosen && { statusChosen: true }),
+    ...(!b.author && b.authorLookup?.state === 'checked' && { authorChecked: true }),
+  };
+  return Object.keys(kept).length ? JSON.stringify(kept) : '';
+}
+
 /** A copy of the library that this app, Excel and other book apps can read. */
-export function toCsv(books: { title: string; author: string; isbn?: string; year?: number; status: Status; addedAt?: string; also?: string }[]): string {
-  return Papa.unparse(
-    {
-      fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added', 'Additional Authors'],
-      data: books.map((b) => [b.title, b.author, b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '', b.also ?? '']),
-    },
-    { escapeFormulae: true },
-  );
+export function toCsv(books: Partial<Book>[]): string {
+  // An apostrophe in front stops Excel from running a cell as a formula. A title that already starts that way gets one more.
+  const guard = (s: string) => (/^'*[=+\-@\t\r]/.test(s) ? `'${s}` : s);
+  return Papa.unparse({
+    fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added', 'Additional Authors', 'App Details'],
+    data: books.map((b) => [guard(b.title ?? ''), guard(b.author ?? ''), b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '', guard(b.also ?? ''), details(b)]),
+  });
 }

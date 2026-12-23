@@ -19,8 +19,12 @@ export const words = (s: string): string[] => normalize(s).split(' ').filter(Boo
 const UNITS = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
 const TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
 
+const RUN_TOGETHER = new RegExp(`^(${TENS.join('|')})(${UNITS.slice(1, 10).join('|')})$`);
+
 /** Writes numbers one way: "nineteen eighty four" becomes "1984" and "slaughterhouse five" becomes "slaughterhouse 5". */
-export function withDigits(tokens: string[]): string[] {
+export function withDigits(given: string[]): string[] {
+  // "eightyfour"
+  const tokens = given.flatMap((t) => t.match(RUN_TOGETHER)?.slice(1) ?? [t]);
   const out: string[] = [];
   let i = 0;
   /** Reads a number below 100. */

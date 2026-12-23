@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import initSqlJs from 'sql.js';
 import { booksFromCalibreDb } from '../src/lib/calibre';
 import { decodeText, draftFromFile, draftFromPaste, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
-import { bestPhotoMatches, explainsCover, photoScore, sameBook, SURE, withoutTaglines } from '../src/lib/match';
+import { bestPhotoMatches, explainsCover, maybeSameBook, photoScore, sameAuthor, sameBook, strangeLine, SURE, withoutTaglines } from '../src/lib/match';
 import { chooseAuthor, splitAtComma } from '../src/lib/authors';
 import { authorKey, sortBooks } from '../src/lib/sort';
 import { LibraryIndex } from '../src/lib/search';
@@ -34,7 +34,6 @@ describe('sameBook', () => {
     sameBook({ title: a[0], author: a[1] }, { title: b[0], author: b[1] });
   it('matches editions and spellings', () => {
     expect(same(['The Hobbit', 'J.R.R. Tolkien'], ['Hobbit', 'Tolkien, J. R. R.'])).toBe(true);
-    expect(same(['Sapiens: A Brief History of Humankind', 'Yuval Noah Harari'], ['Sapiens', 'Yuval Noah Harari'])).toBe(true);
     expect(same(['Dune (Dune, #1)', 'Frank Herbert'], ['Dune', 'Frank Herbert'])).toBe(true);
     expect(same(['Les Misérables', 'Victor Hugo'], ['Les Miserables', 'Victor Hugo'])).toBe(true);
     expect(same(['Good Omens', 'Terry Pratchett, Neil Gaiman'], ['Good Omens', 'Neil Gaiman'])).toBe(true);
@@ -429,5 +428,132 @@ describe('finding authors', () => {
   });
   it('does not guess from other titles', () => {
     expect(chooseAuthor('Zorblax', [found('Zorblax Returns', 'A. Nobody', 9)]).state).toBe('unknown');
+  });
+});
+
+describe('found by the second audit', () => {
+  const as = (list: [string, string][], status: 'owned' | 'wanted' = 'owned') => list.map(([title, author]) => ({ title, author, status }));
+  const kept = (list: [string, string][], mine: Book[] = [], options = { bulk: true }) => planAdd(mine, as(list), options).added.map((b) => b.title);
+
+  it('keeps different books with nearly the same title', () => {
+    const titles = ['Dune', 'Dune: The Graphic Novel', 'Sapiens', 'Sapiens: A Graphic History, Volume 1', 'Mistborn', 'Mistborn: Secret History', 'Batman: Year One', 'Batman'];
+    expect(kept(titles.map((t) => [t, 'A Writer']))).toEqual(titles);
+    expect(kept([['Collected Poems', 'Dylan Thomas'], ['Collected Poems', 'R.S. Thomas'], ['Collected Poems', 'Edward Thomas']])).toHaveLength(3);
+    expect(kept([['Selected Poems', 'Robert Browning'], ['Selected Poems', 'Elizabeth Barrett Browning']])).toHaveLength(2);
+  });
+  it('leaves a longer title of a book in the library to the person', () => {
+    const mine = [book('Sapiens', 'Yuval Noah Harari')];
+    const incoming = as([['Sapiens: A Brief History of Humankind', 'Yuval Noah Harari'], ['Sapiens: A Graphic History, Volume 1', 'Yuval Noah Harari']]);
+    const plan = planAdd(mine, incoming, { bulk: true });
+    expect(plan.matches.map((m) => m?.how)).toEqual(['maybe', undefined]);
+    expect(planAdd(mine, incoming.map((b) => ({ ...b, separate: true as const })), { bulk: true }).added).toHaveLength(2);
+    expect(planAdd(mine, [{ ...mine[0]!, separate: true }]).added).toHaveLength(1);
+    expect(maybeSameBook({ title: 'Mistborn', author: '' }, { title: 'Mistborn: Secret History', author: '' })).toBe(true);
+  });
+  it('never treats a longer title as the wanted book you just bought', () => {
+    const plan = planAdd([book('Dune', 'Frank Herbert', { status: 'wanted' })], as([['Dune: Deluxe', 'Frank Herbert']]), { bulk: true });
+    expect([plan.added.length, plan.promoted.length]).toEqual([1, 0]);
+  });
+  it.each([
+    ['J.K. Rowling', 'Joanne Rowling', true], ['Fyodor Dostoevsky', 'Fyodor Dostoyevsky', true], ['Cixin Liu', 'Liu Cixin', true], ['Ursula K. LeGuin', 'Le Guin, Ursula K.', true],
+    ['Rowling', 'J.K. Rowling', true], ['Homer, Emily Wilson', 'Homer', true], ['Dr. Seuss', 'Seuss', true], ['Frank Herbert', 'Brian Herbert, Kevin J. Anderson', false], ['Stephen King', 'Stephen Fry', false], ['Фёдор Достоевский', 'Fyodor Dostoevsky', true],
+  ])('compares the authors %s and %s', (a, b, same) => expect([sameAuthor(a, b), sameAuthor(b, a)]).toEqual([same, same]));
+  it('fills in an author that was missing, once', () => {
+    const plan = planAdd([], as([['The Gift', ''], ['The Gift', 'Hafez'], ['The Gift', 'Vladimir Nabokov']]), { bulk: true });
+    expect(plan.added.map((b) => b.author)).toEqual(['Hafez', 'Vladimir Nabokov']);
+    const later = planAdd([book('Persuasion', '', { authorLookup: { state: 'unknown', options: [] } })], as([['Persuasion', 'Jane Austen']]), { bulk: true });
+    expect([later.added.length, later.linked[0]!.author, later.linked[0]!.authorLookup]).toEqual([0, 'Jane Austen', undefined]);
+  });
+  it('does not undo a status chosen in the app', () => {
+    const mine = [book('Dune', 'Frank Herbert', { status: 'wanted', statusChosen: true })];
+    expect(planAdd(mine, as([['Dune', 'Frank Herbert']]), { bulk: true }).promoted).toHaveLength(0);
+    expect(planAdd(mine, as([['Dune', 'Frank Herbert']])).promoted).toHaveLength(1);
+  });
+  it('adds a book once when two adds overlap', async () => {
+    const store = await LibraryStore.open('twice');
+    await Promise.all([store.add(as([['Dune', 'Frank Herbert']])), store.add(as([['Dune', 'Frank Herbert']]))]);
+    expect(await store.all()).toHaveLength(1);
+  });
+  it('restores a backup exactly', () => {
+    const mine = [
+      book('Dune', 'Frank Herbert', { coverId: 7 }), book('Dune', 'Frank Herbert', { id: 'second' }), book("'=odd", 'A B'), book('=odd', 'A B'),
+      book('Emma mine', 'Jane Austen', { status: 'wanted', statusChosen: true, calibre: { id: 'u1', seen: { title: 'Emma, "annotated"', author: 'Jane Austen' } } }), book('Diary', '', { authorLookup: { state: 'checked', options: [] } }),
+    ];
+    const draft = draftFromTable(parseCsv(toCsv(mine)));
+    const incoming = draft.groups.flatMap((g) => g.books.map((b) => ({ ...b, status: g.status as 'owned' | 'wanted' })));
+    const plain = (list: Book[]) => list.map(({ id: _, addedAt: __, ...b }) => b).sort((a, b) => (a.title + (a.coverId ?? '') < b.title + (b.coverId ?? '') ? -1 : 1));
+    expect(plain(planAdd([], incoming, { bulk: true, backup: true }).added)).toEqual(plain(mine));
+    expect(planAdd(mine, incoming, { bulk: true, backup: true }).added).toHaveLength(0);
+  });
+
+  const groups = (rows: string[][]) => Object.fromEntries(draftFromTable(rows).groups.map((g) => [`${g.status} ${g.name}`, g.books.map((b) => b.title)]));
+  it('keeps books without an author, but not headings', () => {
+    const rows = [['Title', 'Author'], ['Fiction', ''], ['Dune', 'Frank Herbert'], ['Circe', ''], ['Emma', 'Jane Austen'], ['Poetry', ''], ['Milk', 'Rupi Kaur'], ['It', 'Stephen King']];
+    expect(groups(rows)).toEqual({ 'owned All books': ['Dune', 'Circe', 'Emma', 'Milk', 'It'], 'skip Rows that may not be books': ['Fiction', 'Poetry'] });
+  });
+  it('understands how people mark what they own', () => {
+    const own = (header: string, cells: string[]) => draftFromTable([['Title', 'Author', header], ...cells.map((c, i) => [`Book ${'abcdefghij'[i]}x`, 'A Writer', c])]).groups.filter((g) => g.status === 'owned').reduce((n, g) => n + g.books.length, 0);
+    expect(own('Owned', ['Yes (paperback)', 'Owned x2', '2 copies', 'Kindle', 'ja', 'x'])).toBe(6);
+    expect(own('Owned', ['No', '', '0', 'not yet', '-', 'wishlist'])).toBe(0);
+    expect(own('Wishlist', ['Yes', '', 'x'])).toBe(1);
+    expect(own('Reading Status', ['Want to Read', 'Read'])).toBe(1);
+    expect(own('Collections', ['Wishlist', 'Your library', 'Read but unowned'])).toBe(1);
+  });
+  it('reads Goodreads shelves that say what is owned', () => {
+    const row = (title: string, shelf: string, shelves = '') => [title, 'A Writer', shelf, shelves, '0'];
+    expect(groups([['Title', 'Author', 'Exclusive Shelf', 'Bookshelves', 'Owned Copies'], row('Aa', 'wishlist'), row('Bb', 'sold'), row('Cc', 'to-read', 'to-read, owned'), row('Dd', 'read')])).toEqual({
+      'owned Marked as owned': ['Cc'], 'wanted Wishlist': ['Aa'], 'skip Sold': ['Bb'], 'owned Read': ['Dd'],
+    });
+  });
+  it('reads "Last, First - Title" and leaves out web addresses', () => {
+    expect(draftFromText('Morrison, Toni - Sula\nhttps://example.com\nDune').groups[0]!.books.map((b) => [b.title, b.author])).toEqual([['Sula', 'Toni Morrison'], ['Dune', '']]);
+  });
+
+  const index = new LibraryIndex([
+    book('June', 'A Writer'), book('A Wizard of Earthsea', 'Ursula K. Le Guin'), book('Lust for Life', 'Vincent van Gogh'), book('Henry V', 'William Shakespeare'), book('源氏物語', '紫式部'), book('Nineteen Eighty-Four', 'George Orwell'),
+  ]);
+  it.each([['leguin', 'A Wizard of Earthsea'], ['ursula leguin', 'A Wizard of Earthsea'], ['vangogh', 'Lust for Life'], ['henry 5', 'Henry V'], ['物語', '源氏物語'], ['nineteen eightyfour', 'Nineteen Eighty-Four']])(
+    'finds "%s" for sure', (q, title) => expect(index.find(q)).toMatchObject({ sure: true, books: [{ title }] }));
+  it('calls a different spelling a guess', () => expect(index.find('dune')).toMatchObject({ sure: false, books: [{ title: 'June' }] }));
+
+  const cover = (...lines: [string, number][]) => lines.map(([text, size]) => ({ text, size }));
+  it.each([
+    ['Foundation', 'Isaac Asimov', cover(['ISAAC ASIMOV', 100], ['Foundation and Empire', 30])],
+    ['One Piece, Vol. 1', 'Eiichiro Oda', cover(['ONE PIECE', 100], ['VOL. 7', 40], ['EIICHIRO ODA', 30])],
+    ['One Piece, Vol. 1', 'Eiichiro Oda', cover(['EIICHIRO ODA', 40], ['ONE PIECE 7', 50])],
+    ['The Hobbit', 'J.R.R. Tolkien', cover(['TOLKIEN', 100], ['The Annotated Hobbit', 28])],
+  ])('does not take another book of the series for %s', (title, author, lines) => expect(explainsCover(lines, book(title, author))).toBe(false));
+  it('still knows a book with small print on its cover', () => {
+    const lines = cover(['DUNE', 100], ['FRANK HERBERT', 50], ['A NOVEL', 35], ['The number one bestseller of all time', 20], ['Penguin Classics', 35]);
+    expect(explainsCover(lines, book('Dune', 'Frank Herbert'))).toBe(true);
+    expect(explainsCover(cover(['ONE PIECE', 100], ['VOL. 1', 40]), book('One Piece, Vol. 1', 'Eiichiro Oda'))).toBe(true);
+  });
+  it('points out words that may belong to another title', () => {
+    const dune = book('Dune', 'Frank Herbert');
+    expect(strangeLine(cover(['DUNE', 100], ['MESSIAH', 42], ['FRANK HERBERT', 40]), dune)).toBe('MESSIAH');
+    expect(strangeLine(cover(['DUNE', 100], ['HOUSE ATREIDES', 45], ['BRIAN HERBERT', 40]), dune)).toBe('HOUSE ATREIDES');
+    for (const print of ['Faber & Faber', 'Number One Bestseller', '60th Anniversary', 'Bloomsbury', 'Heartbreaking', 'DEL REY']) {
+      expect(strangeLine(cover(['DUNE', 100], [print, 50], ['FRANK HERBERT', 50]), dune)).toBeUndefined();
+    }
+    expect(explainsCover(cover(['THE MARTIAN', 50], ['ANDY WEIR', 50], ['BRILLIANCE BOOKS', 48]), book('The Martian', 'Andy Weir'), true)).toBe(true);
+    expect(explainsCover(cover(['FRANK HERBERT', 50], ['CHILDREN OF DUNE', 50]), dune, true)).toBe(false);
+  });
+  it('knows ": A Novel" and asks about other longer titles', () => {
+    const same = (a: string, b: string) => sameBook({ title: a, author: 'A Writer' }, { title: b, author: 'A Writer' });
+    const maybe = (a: string, b: string) => maybeSameBook({ title: a, author: 'A Writer' }, { title: b, author: 'A Writer' });
+    expect([same('Emma', 'Emma: A Novel'), same('Educated', 'Educated: A Memoir'), same('Dune', 'Dune: The Graphic Novel')]).toEqual([true, true, false]);
+    expect([maybe('Frankenstein', 'Frankenstein: The 1818 Text'), maybe('The Intelligent Investor', 'The Intelligent Investor: The Definitive Book on Value Investing'), maybe('Educated: A Memoir', 'Educated: The international bestselling memoir')]).toEqual([true, true, true]);
+  });
+  it('restores a second copy from a backup into a library that has one', () => {
+    const one = book('Dune', 'Frank Herbert');
+    const two = as([['Dune', 'Frank Herbert'], ['Dune', 'Frank Herbert']]);
+    expect(planAdd([one], two, { bulk: true, backup: true }).added).toHaveLength(1);
+    expect(planAdd([one, { ...one, id: 'b' }], two, { bulk: true, backup: true }).added).toHaveLength(0);
+  });
+  it('believes an Owned column over a reading status', () => {
+    expect(groups([['Title', 'Author', 'Owned', 'Reading Status'], ['Dune', 'A B', 'Yes', 'To read'], ['Emma', 'A B', 'No', 'To read'], ['It', 'A B', 'N/A', 'Read']])).toEqual({ 'owned Owned': ['Dune'], 'wanted Not marked as owned': ['It'], 'wanted Marked as wanted': ['Emma'] });
+    expect(groups([['Title', 'Author', 'Wishlist'], ['Dune', 'A B', 'Wishlist'], ['Emma', 'A B', '']])).toEqual({ 'owned Owned': ['Emma'], 'wanted Marked as wanted': ['Dune'] });
+    expect(groups([['Title', 'Author', 'Collection'], ['Dune', 'A B', 'Lost Worlds'], ['Emma', 'A B', 'Need to sort']])).toEqual({ 'owned All books': ['Dune', 'Emma'] });
+    expect(groups([['Title', 'Author', 'Exclusive Shelf'], ['Aa', 'A B', 'home-library'], ['Bb', 'A B', 'owned-tbr'], ['Cc', 'A B', 'gave-up'], ['Dd', 'A B', 'library-book']])).toEqual({ 'owned Home library': ['Aa'], 'owned Owned tbr': ['Bb'], 'owned Gave up': ['Cc'], 'skip Library book': ['Dd'] });
   });
 });

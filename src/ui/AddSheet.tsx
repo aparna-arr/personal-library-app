@@ -3,10 +3,10 @@ import { draftFromFile, draftFromPaste, draftFromTable, draftFromText, ImportErr
 import { DuplicateFinder } from '../lib/match';
 import { lookupIsbn, suggest } from '../lib/openlibrary';
 import { identifySpines, loadPhoto, readShelf, type Spine } from '../lib/photo';
-import { planAdd, type AddResult } from '../lib/store';
+import { planAdd, type AddOptions, type AddResult } from '../lib/store';
 import type { Book, BookInfo, NewBook, Status } from '../lib/types';
 import { AddChoices, Badge } from './App';
-import { BookText, Cover, Icon, LoadMore, PhotoButton, plural, Progress, readingLabel, Sheet, StatusPicker } from './parts';
+import { BookText, Cover, Icon, Leaving, LoadMore, PhotoButton, plural, Progress, readingLabel, Sheet, StatusPicker } from './parts';
 
 export type AddMode = 'menu' | 'title' | 'shelf' | 'file' | 'text';
 
@@ -14,10 +14,23 @@ interface Props {
   mode: AddMode;
   query: string;
   books: Book[];
-  onAdd: (b: NewBook[]) => Promise<AddResult>;
+  /** A shelf photo to start with. */
+  photo?: File | undefined;
+  guard: { current: (() => boolean) | undefined };
+  onAdd: (b: NewBook[], options?: AddOptions) => Promise<AddResult>;
   onClose: () => void;
   onMode: (m: AddMode) => void;
 }
+
+/** What a screen has in hand that would be lost by leaving it. */
+interface Work {
+  unsaved?: string | false;
+  /** What a step back within the screen would lose. */
+  choices?: string;
+  /** Goes back one step within the screen. */
+  back?: () => void;
+}
+type Inner = Props & { work: { current: Work } };
 
 const TITLES: Record<AddMode, string> = {
   menu: 'Add books',
@@ -28,28 +41,68 @@ const TITLES: Record<AddMode, string> = {
 };
 
 export function AddSheet(props: Props) {
-  const { mode, onClose, onMode } = props;
+  const { mode, query, guard, onClose, onMode } = props;
+  const work = useRef<Work>({});
+  const [leaving, setLeaving] = useState<{ text: string; go: () => void }>();
+  /** Goes on at once, or asks first when something would be lost. */
+  const leave = (go: () => void, text = work.current.unsaved) =>
+    text
+      ? setLeaving({
+          text,
+          go: () => {
+            setLeaving(undefined);
+            go();
+          },
+        })
+      : go();
+  const back = () => (work.current.back ? leave(work.current.back, work.current.choices ?? '') : leave(() => onMode('menu')));
+  useEffect(() => {
+    guard.current = () => {
+      if (leaving) setLeaving(undefined);
+      else if (work.current.back || (mode !== 'menu' && !query)) back();
+      else leave(onClose);
+      return true;
+    };
+    return () => {
+      guard.current = undefined;
+    };
+  });
+  const inner = { ...props, work };
   return (
-    <Sheet title={TITLES[mode]} onClose={onClose} {...(mode !== 'menu' && { onBack: () => onMode('menu') })}>
+    <Sheet
+      title={TITLES[mode]}
+      onClose={() => leave(onClose)}
+      {...(mode !== 'menu' && { onBack: back })}
+      question={leaving && <Leaving text={leaving.text} leave="Leave" stay="Stay here" onLeave={leaving.go} onStay={() => setLeaving(undefined)} />}
+    >
       {mode === 'menu' && <AddChoices onPick={onMode} />}
-      {mode === 'title' && <AddByTitle {...props} />}
-      {mode === 'shelf' && <AddShelf {...props} />}
-      {mode === 'file' && <AddFile {...props} />}
-      {mode === 'text' && <AddText {...props} />}
+      {mode === 'title' && <AddByTitle {...inner} />}
+      {mode === 'shelf' && <AddShelf {...inner} />}
+      {mode === 'file' && <AddFile {...inner} />}
+      {mode === 'text' && <AddText {...inner} />}
     </Sheet>
   );
 }
 
-function AddByTitle({ query: initial, books, onAdd }: Props) {
+function AddByTitle({ query: initial, books, onAdd, work }: Inner) {
   const [query, setQuery] = useState(initial);
   const [status, setStatus] = useState<Status>('owned');
   const [found, setFound] = useState<BookInfo[]>([]);
   const [state, setState] = useState<'idle' | 'loading' | 'done' | 'failed'>('idle');
   const [manual, setManual] = useState<{ title: string; author: string }>();
-  const input = useRef<HTMLInputElement>(null);
+  const adding = useRef(new Set<string>());
+  /** A second tap while the first is still being saved does nothing. */
+  const add = async (book: NewBook) => {
+    const key = `${book.title}|${book.author}`;
+    if (adding.current.has(key)) return false;
+    adding.current.add(key);
+    await onAdd([book]);
+    adding.current.delete(key);
+    return true;
+  };
+  work.current = manual ? { back: () => setManual(undefined) } : {};
   const finder = useMemo(() => new DuplicateFinder(books), [books]);
 
-  useEffect(() => input.current?.focus(), []);
   useEffect(() => {
     const q = query.trim();
     if (q.length < 2) {
@@ -81,27 +134,31 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
   }, [query]);
 
   if (manual) {
+    const typed = { title: manual.title, author: manual.author };
+    const twin = finder.find(typed) ?? finder.findMaybe(typed);
+    const have = twin && !(twin.status === 'wanted' && status === 'owned') ? twin : undefined;
     return (
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          await onAdd([{ title: manual.title.trim(), author: manual.author.trim(), status }]);
+          if (!(await add({ title: manual.title.trim(), author: manual.author.trim(), status, ...(have && { separate: true as const }) }))) return;
           setManual(undefined);
           setQuery('');
         }}
       >
         <label class="field">
           Title
-          <input required value={manual.title} onInput={(e) => setManual({ ...manual, title: e.currentTarget.value })} />
+          <input required autofocus value={manual.title} onInput={(e) => setManual({ ...manual, title: e.currentTarget.value })} />
         </label>
         <label class="field">
           Author
           <input value={manual.author} onInput={(e) => setManual({ ...manual, author: e.currentTarget.value })} />
         </label>
         <StatusPicker value={status} onChange={setStatus} />
+        {have && <p class="hint" role="status">Already in your library: {have.title}{have.author && ` by ${have.author}`}. Add it only if this is another book or a second copy.</p>}
         <div class="row">
           <button type="button" class="secondary" onClick={() => setManual(undefined)}>Back to search</button>
-          <button class="primary" disabled={!manual.title.trim()}>Add book</button>
+          <button class="primary" disabled={!manual.title.trim()}>{have ? 'Add it anyway' : 'Add book'}</button>
         </div>
       </form>
     );
@@ -112,7 +169,7 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
       <div class="search">
         <Icon name="search" />
         <input
-          ref={input}
+          autofocus
           type="search"
           placeholder="Title, author, or both"
           aria-label="Title, author, or both"
@@ -128,14 +185,18 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
       <ul class={`books${state === 'loading' ? ' stale' : ''}`}>
         {found.map((b) => {
           const have = finder.find(b);
+          const alike = have ? undefined : finder.findMaybe(b);
           return (
             <li key={b.title + b.author}>
               {have && !(have.status === 'wanted' && status === 'owned') ? (
                 <div class="book still"><Cover book={b} /><BookText book={b} year /><Badge status={have.status} /></div>
               ) : (
-                <button class="book" disabled={state === 'loading'} onClick={() => onAdd([{ ...b, status }])} aria-label={`Add ${b.title} by ${b.author}`}>
+                <button class="book" disabled={state === 'loading'} onClick={() => add({ ...b, status })} aria-label={`Add ${b.title} by ${b.author}`}>
                   <Cover book={b} />
-                  <BookText book={b} year />
+                  <span class="book-text">
+                    <BookText book={b} year />
+                    {alike && <span class="same">You have: {alike.title}</span>}
+                  </span>
                   <span class="add-mark"><Icon name="plus" /></span>
                 </button>
               )}
@@ -148,7 +209,7 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
   );
 }
 
-function AddFile(props: Props) {
+function AddFile(props: Inner) {
   const [draft, setDraft] = useState<ImportDraft>();
   const [error, setError] = useState('');
   const [reading, setReading] = useState(false);
@@ -166,6 +227,7 @@ function AddFile(props: Props) {
       setReading(false);
     }
   };
+  props.work.current = {};
   if (draft) return <Review {...props} draft={draft} onDraft={setDraft} />;
   if (reading) return <Progress label="Reading your file" />;
   return (
@@ -194,15 +256,16 @@ function AddFile(props: Props) {
   );
 }
 
-function AddText(props: Props) {
+function AddText(props: Inner) {
   const [text, setText] = useState('');
   const [draft, setDraft] = useState<ImportDraft>();
+  props.work.current = { unsaved: !!text.trim() && 'The books on this list are not added yet.', ...(draft && { back: () => setDraft(undefined) }) };
   if (draft) return <Review {...props} draft={draft} onDraft={setDraft} />;
   return (
     <>
       <label class="field">
         One book on each line
-        <textarea rows={9} value={text} placeholder={'Dune by Frank Herbert\nBeloved - Toni Morrison\nPiranesi'} onInput={(e) => setText(e.currentTarget.value)} />
+        <textarea autofocus rows={9} value={text} placeholder={'Dune by Frank Herbert\nBeloved - Toni Morrison\nPiranesi'} onInput={(e) => setText(e.currentTarget.value)} />
       </label>
       <button class="primary wide" disabled={!text.trim()} onClick={() => setDraft(draftFromPaste(text))}>Review books</button>
     </>
@@ -215,7 +278,7 @@ const FIRST = 5;
 const MORE = 60;
 
 /** Every book in a group, a few at a time, each with a tick to leave it out. */
-function BookList({ books, off, onToggle, open }: { books: ShelfGroup['books']; off: ReadonlySet<object>; onToggle?: ((b: object) => void) | undefined; open: boolean }) {
+function BookList({ books, off, tag, onToggle, open }: { books: ShelfGroup['books']; off: ReadonlySet<object>; tag: (b: object) => string; onToggle?: ((b: object) => void) | undefined; open: boolean }) {
   const [shown, setShown] = useState(open || books.length <= FIRST + 2 ? MORE : FIRST);
   return (
     <>
@@ -225,6 +288,7 @@ function BookList({ books, off, onToggle, open }: { books: ShelfGroup['books']; 
             <label>
               {onToggle && <input type="checkbox" checked={!off.has(b)} onChange={() => onToggle(b)} />}
               <BookText book={b} />
+              {tag(b) && <span class="tag">{tag(b)}</span>}
             </label>
           </li>
         ))}
@@ -239,30 +303,58 @@ function BookList({ books, off, onToggle, open }: { books: ShelfGroup['books']; 
   );
 }
 
+/** Puts something in a set, or takes it out again. */
+const switched = (item: object) => (old: ReadonlySet<object>) => {
+  const next = new Set(old);
+  if (!next.delete(item)) next.add(item);
+  return next;
+};
+
 /** Shows what an import will do before it happens. */
-function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: ImportDraft; onDraft: (d: ImportDraft) => void }) {
+function Review({ draft, onDraft: change, onAdd, onClose, books, work }: Inner & { draft: ImportDraft; onDraft: (d: ImportDraft) => void }) {
   const [busy, setBusy] = useState<number>();
+  // Choosing the same file again is easy, but choices made here would be lost.
+  const touched = useRef(false);
+  if (touched.current) {
+    work.current.choices = 'The choices you made in this list would be lost.';
+    work.current.unsaved ||= 'These books are not added yet, and your choices would be lost.';
+  }
+  const onDraft = (d: ImportDraft) => {
+    touched.current = true;
+    change(d);
+  };
   const [off, setOff] = useState<ReadonlySet<object>>(new Set());
-  const toggle = (book: object) =>
-    setOff((old) => {
-      const next = new Set(old);
-      if (!next.delete(book)) next.add(book);
-      return next;
-    });
+  const toggle = (book: object) => {
+    touched.current = true;
+    setOff(switched(book));
+  };
   const setStatus = (group: ShelfGroup, status: ShelfGroup['status']) =>
     onDraft({ ...draft, groups: draft.groups.map((g) => (g === group ? { ...g, status } : g)) });
-  const list = useMemo(
-    () => draft.groups.flatMap((g) => (g.status === 'skip' ? [] : g.books.filter((b) => !off.has(b)).map((b): NewBook => ({ ...b, status: g.status as Status })))),
+  /** Books that look like one in the library but that the person says are others. */
+  const [apart, setApart] = useState<ReadonlySet<object>>(new Set());
+  const options = useMemo((): AddOptions => ({ bulk: true, backup: draft.source === 'library' }), [draft.source]);
+  const rows = useMemo(
+    () => draft.groups.flatMap((g) => (g.status === 'skip' ? [] : g.books.filter((b) => !off.has(b)).map((b) => ({ from: b as object, book: { ...b, status: g.status as Status } as NewBook })))),
     [draft, off],
   );
+  const alike = useMemo(() => {
+    const { matches } = planAdd(books, rows.map((r) => r.book), options);
+    return rows.flatMap((r, i) => (matches[i]?.how === 'maybe' ? [{ ...r, mine: matches[i]!.book }] : []));
+  }, [books, rows, options]);
+  const list = useMemo(() => rows.map((r): NewBook => (apart.has(r.from) ? { ...r.book, separate: true } : r.book)), [rows, apart]);
   // Work out what will really change, so the numbers here are the numbers the person ends up with.
-  const plan = useMemo(() => planAdd(books, list), [books, list]);
+  const plan = useMemo(() => planAdd(books, list, options), [books, list, options]);
   const added = plan.added.length + plan.promoted.length;
-  const have = useMemo(() => {
-    const finder = new DuplicateFinder(books);
-    return list.filter((b) => finder.find(b)).length - plan.promoted.length;
-  }, [books, list, plan]);
-  const repeated = list.length - have - added;
+  const tags = useMemo(() => {
+    const bought = new Set(plan.promoted.map((b) => b.id));
+    return new Map(
+      plan.matches.flatMap((m, i): [object, string][] => (m ? [[rows[i]!.from, m.how === 'repeat' ? 'Repeated' : m.how === 'maybe' ? 'See above' : bought.has(m.book.id) ? 'Was wanted' : 'Already added']] : [])),
+    );
+  }, [plan, rows]);
+  const count = (tag: string) => [...tags.values()].filter((t) => t === tag).length;
+  const have = count('Already added');
+  const repeated = count('Repeated');
+  const kept = plan.matches.filter((m, i) => m?.how === 'same' && m.book.status === 'wanted' && m.book.statusChosen && list[i]!.status === 'owned').length;
   const noAuthor = plan.added.filter((b) => !b.author && !b.isbn).length;
   // Importing from Calibre again is an update, so say what it will change.
   const isUpdate = draft.source === 'calibre' && books.some((b) => b.calibre);
@@ -271,19 +363,25 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
     return isUpdate ? books.filter((b) => b.calibre && !inFile.has(b.calibre.id)).length : 0;
   }, [draft, books]);
 
+  const started = useRef(false);
   const finish = async () => {
+    if (started.current) return;
+    started.current = true;
     // Lines that hold only an ISBN need their title looked up.
     const bare = list.filter((b) => b.isbn && b.title === `ISBN ${b.isbn}`);
     for (const [i, b] of bare.entries()) {
       setBusy(i / bare.length);
       try {
         const info = await lookupIsbn(b.isbn!);
-        if (info) Object.assign(b, info);
+        if (info) {
+          const { otherTitles: _, ownTitle: __, ...plain } = info;
+          Object.assign(b, plain);
+        }
       } catch {
         break;
       }
     }
-    await onAdd(list);
+    await onAdd(list, options);
     onClose();
   };
   const table = draft.table;
@@ -298,6 +396,7 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
         {gone > 0 && ` ${plural(gone, 'book')} from an earlier import ${gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
         {!isUpdate && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
         {!isUpdate && repeated > 0 && ` ${plural(repeated, 'row')} ${repeated === 1 ? 'repeats' : 'repeat'} another book in the file and will be added once.`}
+        {kept > 0 && ` ${plural(kept, 'book')} that you moved to Want to read ${kept === 1 ? 'stays' : 'stay'} there.`}
         {noAuthor > 0 && ` ${plural(noAuthor, 'book')} ${noAuthor === 1 ? 'has' : 'have'} no author. The app will look for ${noAuthor === 1 ? 'it' : 'them'} after you add ${noAuthor === 1 ? 'it' : 'them'}, and you can check what it finds.`}
         {draft.unreadable > 0 && ` ${plural(draft.unreadable, 'row')} had no title and will be left out.`}
       </p>
@@ -322,6 +421,41 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
       {table && table.authorColumn >= 0 && (
         <button class="link" onClick={() => choose(table.authorColumn, table.titleColumn)}>Swap title and author</button>
       )}
+      {draft.source === 'text' && draft.groups.some((g) => g.books.some((b) => b.author)) && (
+        <button
+          class="link"
+          onClick={() => onDraft({ ...draft, groups: draft.groups.map((g) => ({ ...g, books: g.books.map((b) => (b.author ? { ...b, title: b.author, author: b.title } : b)) })) })}
+        >
+          Swap title and author
+        </button>
+      )}
+      {draft.source === 'goodreads' && <p class="hint">Goodreads lists the books you have read, also borrowed ones. For each group below, say whether you own them.</p>}
+      {alike.length > 0 && (
+        <section class="group">
+          <h3>You may have these already <span>{alike.length.toLocaleString()}</span></h3>
+          <p class="hint">The titles are nearly the same as a book in your library. Tick any that are a different book.</p>
+          <ul class="picks">
+            {alike.map(({ from, book, mine }, i) => (
+              <li key={i}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={apart.has(from)}
+                    onChange={() => {
+                      touched.current = true;
+                      setApart(switched(from));
+                    }}
+                  />
+                  <span class="book-text">
+                    <span class="title">{book.title}</span>
+                    <span class="same">You have: {mine.title}</span>
+                  </span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {draft.groups.map((g) => (
         <section class="group" key={g.name}>
           <h3>{g.name} <span>{g.books.length.toLocaleString()}</span></h3>
@@ -330,19 +464,19 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
             <button aria-pressed={g.status === 'wanted'} onClick={() => setStatus(g, 'wanted')}>Want to read</button>
             <button aria-pressed={g.status === 'skip'} onClick={() => setStatus(g, 'skip')}>Leave out</button>
           </div>
-          <BookList books={g.books} off={off} onToggle={g.status === 'skip' ? undefined : toggle} open={draft.groups.length === 1} />
+          <BookList books={g.books} off={off} tag={(b) => tags.get(b) ?? ''} onToggle={g.status === 'skip' ? undefined : toggle} open={draft.groups.length === 1} />
         </section>
       ))}
-<div class="stick">
+      <div class="stick">
         <button class="primary wide" disabled={!list.length} onClick={finish}>
-          {isUpdate ? 'Update library' : added || !list.length ? `Add ${plural(added, 'book')}` : 'Nothing new to add'}
+          {isUpdate ? 'Update library' : added || !list.length ? `Add ${plural(added, 'book')}` : plan.linked.length ? 'Fill in missing details' : 'Nothing new to add'}
         </button>
       </div>
     </>
   );
 }
 
-function AddShelf({ books, onAdd, onClose }: Props) {
+function AddShelf({ books, photo: first, onAdd, onClose, work }: Inner) {
   const [spines, setSpines] = useState<Spine[]>();
   const [progress, setProgress] = useState<{ label: string; fraction?: number }>();
   const [error, setError] = useState('');
@@ -357,7 +491,7 @@ function AddShelf({ books, onAdd, onClose }: Props) {
     setProgress({ label: 'Looking at your photo' });
     try {
       const photo = await loadPhoto(file, 3000);
-      const list = await readShelf(photo, books, (stage, fraction) => setProgress({ label: readingLabel(stage), fraction }));
+      const list = await readShelf(photo, books, (stage, fraction) => setProgress({ label: readingLabel(stage), fraction }), signal);
       if (signal.aborted) return;
       setProgress(undefined);
       if (!list.length) return setError('No titles could be read in this photo. Move closer, so the spines fill the picture.');
@@ -377,18 +511,24 @@ function AddShelf({ books, onAdd, onClose }: Props) {
       await identifySpines(list, books, (s) => setSpines((all) => all?.map((x) => (x.id === s.id ? s : x))), signal);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      setSpines((all) => all?.map((s) => (s.state === 'waiting' ? { ...s, state: 'unsure', failed: true } : s)));
+      setSpines((all) => all?.map((s) => (s.state !== 'waiting' ? s : s.probably ? { ...s, state: 'have', book: s.probably } : { ...s, state: 'unsure', failed: true })));
     }
   };
 
+  useEffect(() => {
+    if (first) void start(first);
+  }, []);
+
+  const started = useRef(false);
+  work.current = progress || spines?.some((s) => s.state !== 'have') ? { unsaved: 'The books in this photo are not added yet.' } : {};
   if (progress) return <Progress {...progress} />;
   if (!spines) {
     return (
       <>
         <p>Fill the picture with one or two shelves, straight on and in good light. You can check every title before anything is added.</p>
         {error && <p class="error" role="alert">{error}</p>}
-        <PhotoButton class="primary wide" camera onPhoto={start}><Icon name="camera" /> Take a photo</PhotoButton>
-        <PhotoButton class="secondary wide" onPhoto={start}>Choose a photo</PhotoButton>
+        <PhotoButton use="shelf" class="primary wide" camera onPhoto={start}><Icon name="camera" /> Take a photo</PhotoButton>
+        <PhotoButton use="shelf" class="secondary wide" onPhoto={start}>Choose a photo</PhotoButton>
       </>
     );
   }
@@ -400,14 +540,29 @@ function AddShelf({ books, onAdd, onClose }: Props) {
   const failed = unsure.filter((s) => s.failed).length;
   const toggle = (id: number) => setOff((o) => { const n = new Set(o); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const typed = unsure.filter((s) => edited.get(s.id)?.trim());
-  const picked: NewBook[] = [
-    ...found.filter((s) => !off.has(s.id)).map((s) => ({ ...s.book!, status: 'owned' as const })),
-    ...typed.flatMap((s) => draftFromText(edited.get(s.id)!).groups[0]?.books ?? []).map((b) => ({ ...b, status: 'owned' as const })),
+  const chosen = [
+    ...found.filter((s) => !off.has(s.id)).map((s) => ({ id: s.id, book: s.book! })),
+    ...typed.flatMap((s) => (draftFromText(edited.get(s.id)!).groups[0]?.books ?? []).slice(0, 1).map((book) => ({ id: s.id, book }))),
   ];
+  // Open Library is asked about one spine a second, and often twice.
+  const minutes = Math.round((waiting.length * 1.6) / 60);
+  const update = (id: number, change: Partial<Spine>) => setSpines((all) => all?.map((s) => (s.id === id ? { ...s, ...change } : s)));
+  const add = async () => {
+    if (started.current) return;
+    started.current = true;
+    // Adding what is ready does not stop the search for the rest.
+    const more = waiting.length > 0;
+    if (!more) stop.current.abort();
+    await onAdd(chosen.map(({ book }) => ({ ...book, status: 'owned' as const })));
+    if (!more) return onClose();
+    for (const { id, book } of chosen) update(id, { state: 'have', book });
+    started.current = false;
+  };
 
   return (
     <>
       {waiting.length > 0 && <Progress label={`Looking up ${plural(waiting.length, 'more spine')}`} fraction={1 - waiting.length / spines.length} />}
+      {waiting.length > 0 && <p class="hint">{minutes > 0 ? `This takes about ${plural(minutes, 'minute')}. ` : ''}You can add the books that are ready in the meantime.</p>}
       {error && <p class="error" role="alert">{error}</p>}
       {!waiting.length && failed > 0 && (
         <button class="secondary wide" onClick={() => lookUp(spines.map((s) => (s.failed ? { ...s, state: 'waiting', failed: false } : s)))}>
@@ -462,12 +617,22 @@ function AddShelf({ books, onAdd, onClose }: Props) {
       {have.length > 0 && (
         <section class="group">
           <h3>Already in your library <span>{have.length}</span></h3>
-          <ul class="sample">{have.map((s) => <li key={s.id}><strong>{s.book!.title}</strong>{s.book!.author && ` by ${s.book!.author}`}</li>)}</ul>
+          <ul class="spines have">
+            {have.map((s) => (
+              <li key={s.id} class="spine-edit">
+                <img src={s.image} alt={`Spine that reads ${s.text}`} />
+                <BookText book={s.book!} />
+                <button class="link" aria-label={`The spine that reads ${s.text} is not ${s.book!.title}`} onClick={() => setSpines((all) => all?.map(({ book, probably: _, ...x }) => (x.id === s.id ? { ...x, state: 'unsure' as const } : { ...x, ...(book && { book }) })))}>
+                  This is another book
+                </button>
+              </li>
+            ))}
+          </ul>
         </section>
       )}
       <div class="stick">
-        <button class="primary wide" disabled={!picked.length} onClick={async () => { stop.current.abort(); await onAdd(picked); onClose(); }}>
-          {picked.length ? `Add ${plural(picked.length, 'book')}` : waiting.length ? 'Looking up books' : 'Nothing to add'}
+        <button class="primary wide" disabled={!chosen.length} onClick={add}>
+          {chosen.length ? `Add ${plural(chosen.length, 'book')}` : waiting.length ? 'Looking up books' : 'Nothing to add'}
         </button>
       </div>
     </>

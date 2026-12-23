@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { Book } from '../lib/types';
-import { Cover, Sheet, StatusPicker } from './parts';
+import { Cover, Leaving, Sheet, StatusPicker } from './parts';
 
 export function BookSheet({ book, onSave, onRemove, onClose, guard }: { guard: { current: (() => boolean) | undefined }; book: Book; onSave: (b: Book) => Promise<void>; onRemove: (b: Book) => void; onClose: () => void }) {
   const [title, setTitle] = useState(book.title);
@@ -20,22 +20,19 @@ export function BookSheet({ book, onSave, onRemove, onClose, guard }: { guard: {
     };
   });
   return (
-    <Sheet title="Book details" onClose={() => hold() || onClose()}>
-      {asking && (
-        <div class="verdict unknown" role="alert">
-          <div>
-            <p>You changed this book but did not save it.</p>
-            <div class="row">
-              <button class="secondary" onClick={onClose}>Discard changes</button>
-              <button class="primary" onClick={() => setAsking(false)}>Keep editing</button>
-            </div>
-          </div>
-        </div>
-      )}
+    <Sheet
+      title="Book details"
+      onClose={() => hold() || onClose()}
+      question={asking && <Leaving text="You changed this book but did not save it." leave="Discard" stay="Keep editing" onLeave={onClose} onStay={() => setAsking(false)} />}
+    >
       <div class="detail">
         <Cover book={book} large />
         <div>
-          <StatusPicker value={book.status} onChange={(status) => onSave({ ...book, status })} />
+          <StatusPicker value={book.status} onChange={(status) => {
+              const { statusChosen: _, ...rest } = book;
+              // An import would otherwise turn a borrowed book back into an owned one.
+              if (status !== book.status) void onSave({ ...rest, status, ...(status === 'wanted' && { statusChosen: true as const }) });
+            }} />
           {book.year && <p>{book.calibre ? 'Published' : 'First published'} in {book.year}</p>}
           {book.isbn && <p>ISBN {book.isbn}</p>}
           {book.also && <p>With {book.also}</p>}

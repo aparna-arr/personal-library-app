@@ -60,4 +60,6 @@ Android installs an update over the old app only when both are signed with the s
 | `src/ui` | Screens |
 | `public/ocr` | The models, with their Apache-2.0 license |
 
+An emulator without hardware acceleration cannot show the web page. The camera, file picker and "save as" parts can still be tried there with a debug build: `adb shell am start -n app.library.books/.PhoneTestActivity`, with the results in `adb logcat -s PhoneTest`.
+
 Every push to `main` is tested by `.github/workflows/test.yml`.

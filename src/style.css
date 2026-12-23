@@ -5,6 +5,7 @@
   --ink: light-dark(#17211d, #e8eee9);
   --soft: light-dark(#56625c, #9fb0a8);
   --line: light-dark(#d5dcd5, #2f3c37);
+  --edge: light-dark(#7d8a83, #74857d);
   --green: light-dark(#0f5a43, #6cc9a4);
   --on-green: light-dark(#ffffff, #0b1f18);
   --amber: light-dark(#8a5a00, #efbd5c);
@@ -60,7 +61,7 @@ main .books li { content-visibility: auto; contain-intrinsic-size: auto 85px; }
 .title, .author { overflow-wrap: anywhere; }
 .title { font-weight: 620; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .author { color: var(--soft); font-size: 15px; }
-.badge { flex: none; max-width: 104px; display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 9px; font-size: 14px; line-height: 1.2; font-weight: 650; }
+.badge { flex: none; max-width: 40%; display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 9px; font-size: 14px; line-height: 1.2; font-weight: 650; }
 .badge .icon { width: 16px; height: 16px; stroke-width: 3; }
 .badge.owned { background: var(--green); color: var(--on-green); }
 .badge.wanted { color: var(--amber); padding-right: 0; }
@@ -89,7 +90,7 @@ small { color: var(--soft); font-size: 15px; }
 
 dialog { width: 100%; max-width: 620px; max-height: none; height: 100dvh; margin: 0 auto; padding: 0; border: 0; background: none; color: inherit; overflow: hidden; }
 dialog::backdrop { background: #0a120fa6; }
-.sheet { position: absolute; inset: auto 0 0; max-height: calc(100dvh - 24px - env(safe-area-inset-top)); display: flex; flex-direction: column; background: var(--paper); border-radius: 20px 20px 0 0; }
+.sheet { position: absolute; inset: auto 0 0; max-height: calc(100dvh - 24px - env(safe-area-inset-top)); display: flex; flex-direction: column; background: var(--paper); border-radius: 20px 20px 0 0; border-top: 1px solid var(--line); }
 .sheet header { display: flex; align-items: center; gap: 4px; padding: 12px 8px 8px 20px; }
 .sheet header:has([aria-label='Back']) { padding-left: 8px; }
 .sheet h2 { flex: 1; font-size: 24px; }
@@ -108,7 +109,7 @@ form.row { display: flex; }
 form.row > .primary { flex: none; }
 .grow { flex: 1; min-width: 0; }
 .field { display: grid; gap: 6px; font-weight: 600; cursor: default; }
-.field input, .field textarea, .field select, .spine-edit input { width: 100%; min-height: 50px; padding: 10px 14px; font-weight: 400; background: var(--panel); border: 2px solid var(--line); border-radius: 11px; }
+.field input, .field textarea, .field select, .spine-edit input { width: 100%; min-height: 50px; padding: 10px 14px; font-weight: 400; background: var(--panel); border: 2px solid var(--edge); border-radius: 11px; }
 .field textarea { resize: vertical; }
 .segments { display: flex; background: color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 12px; padding: 4px; }
 .segments button { flex: 1; min-height: 44px; padding: 0 8px; border-radius: 9px; color: var(--soft); font-size: 16px; }
@@ -184,3 +185,10 @@ div.stick { --under: calc(24px + env(safe-area-inset-bottom)); bottom: calc(-1 *
 .book:disabled { cursor: default; }
 .verdict > div { min-width: 0; }
 .heading .icon { stroke-width: 3.5; }
+.question { padding: 4px 20px 12px; }
+.badge.wanted { max-width: 104px; }
+.segments button[aria-pressed='true'] { outline: 2px solid var(--edge); outline-offset: -2px; }
+.segments button[aria-pressed='true']:focus-visible { outline: 3px solid var(--green); }
+.tag { flex: none; color: var(--soft); font-size: 14px; }
+.same { color: var(--soft); font-size: 15px; }
+.spine-edit .link, .have .link { justify-self: start; }

@@ -14,6 +14,25 @@ interface Entry {
 /** Words that people add to a search but that say little about the book. */
 const FILLER = new Set(['a', 'an', 'the', 'by', 'of', 'and', 'in', 'book', 'novel', 'author']);
 
+const ROMAN: Record<string, string> = { ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8', ix: '9' };
+/** "Henry V" is also typed as "henry 5". A lone V counts only at the end. */
+const withRoman = (tokens: string[]) => tokens.map((t, i) => ROMAN[t] ?? (i > 0 && i === tokens.length - 1 && t === 'v' ? '5' : t));
+
+const PARTICLE = /^(le|la|du|de|da|di|del|van|von|der|den|ter|ten|st|saint|mc|mac|o|el|al|san)$/;
+
+/** "Le Guin" is also typed as "leguin", and "van der Berg" as "vanderberg". */
+function joinedNames(tokens: string[]): string[] {
+  const out: string[] = [];
+  tokens.forEach((t, i) => {
+    let name = t;
+    for (let j = i + 1; j < tokens.length && PARTICLE.test(tokens[j - 1]!); j++) out.push((name += tokens[j]!));
+  });
+  return out;
+}
+
+/** Chinese, Japanese and Korean are written without spaces, so look for the text anywhere. */
+const NO_SPACES = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
 /** "J.K. Rowling" is also typed as "jk rowling". */
 function joinedInitials(tokens: string[]): string[] {
   const out: string[] = [];
@@ -36,12 +55,12 @@ export class LibraryIndex {
     this.entries = books
       .map((book) => {
         const title = words(book.title);
-        const digits = withDigits(title);
+        const digits = withRoman(withDigits(title));
         const author = words(`${book.author} ${book.also ?? ''}`);
         return {
           book,
           title: digits.length === title.length && digits.every((d, i) => d === title[i]) ? title : [...title, ...digits],
-          author: [...author, ...joinedInitials(author)],
+          author: [...author, ...joinedInitials(author), ...joinedNames(author)],
           sortKey: withoutArticle(title).join(' '),
           compact: digits.join(''),
         };
@@ -53,7 +72,20 @@ export class LibraryIndex {
     return this.entries.map((e) => e.book);
   }
 
-  search(query: string): Book[] {
+  search = (query: string): Book[] => this.find(query).books;
+
+  /** `sure` is false when only a different spelling fits, so "june" for "dune" is a guess and not an answer. */
+  find(query: string): { books: Book[]; sure: boolean } {
+    const books = this.asTyped(query);
+    if (books.length) return { books, sure: true };
+    // Only forgive typing mistakes when nothing matches as typed.
+    const terms = words(query);
+    const useful = withRoman(withDigits(terms)).filter((t) => !FILLER.has(t));
+    const typos = this.rank(terms, withoutArticle(terms).join(' '), true);
+    return { books: typos.length || !useful.length ? typos : this.rank(useful, useful.join(' '), true), sure: false };
+  }
+
+  private asTyped(query: string): Book[] {
     const isbn = /\d{9}/.test(query.replace(/[-\s]/g, '')) ? toIsbn13(query) : undefined;
     if (isbn) return this.entries.filter((e) => e.book.isbn === isbn).map((e) => e.book);
     const terms = words(query);
@@ -62,16 +94,12 @@ export class LibraryIndex {
     const exact = this.rank(terms, phrase, false);
     if (exact.length) return exact;
     // Then other ways to write the same thing: "slaughterhouse 5", "catch22", "dune by frank herbert".
-    const digits = withDigits(terms);
+    const digits = withRoman(withDigits(terms));
     const compact = digits.join('');
-    const joined = compact.length >= 4 ? this.entries.filter((e) => e.compact.includes(compact)).map((e) => e.book) : [];
+    const joined = compact.length >= (NO_SPACES.test(compact) ? 1 : 4) ? this.entries.filter((e) => e.compact.includes(compact)).map((e) => e.book) : [];
     if (joined.length) return joined;
     const useful = digits.filter((t) => !FILLER.has(t));
-    const plain = useful.length ? this.rank(useful, useful.join(' '), false) : [];
-    if (plain.length) return plain;
-    // Only forgive typing mistakes when nothing matches as typed.
-    const typos = this.rank(terms, phrase, true);
-    return typos.length || !useful.length ? typos : this.rank(useful, useful.join(' '), true);
+    return useful.length ? this.rank(useful, useful.join(' '), false) : [];
   }
 
   /** Books that fit at least half of a search that found nothing, best first. */

@@ -15,6 +15,21 @@ export interface AddResult {
   /** Books that only gained background details: their link to Calibre, or an earlier date added. */
   linked: Book[];
   skipped: number;
+  /** What became of each incoming book that was not added, in the order given. */
+  matches: (Match | undefined)[];
+}
+
+export interface Match {
+  /** `maybe` was not added, because it may be the same as `book`. `repeat` is in the incoming list twice. */
+  how: 'same' | 'maybe' | 'repeat';
+  book: Book;
+}
+
+export interface AddOptions {
+  /** The books come from a file or a list, not one by one from the person. */
+  bulk?: boolean;
+  /** The books come from a backup, where books that look alike are there on purpose. */
+  backup?: boolean;
 }
 
 const DETAILS = ['title', 'author', 'isbn', 'year'] as const;
@@ -36,30 +51,48 @@ function updateFromCalibre(book: Book, link: NonNullable<Book['calibre']>): { bo
 }
 
 /** Decides what adding a list of books changes, without duplicating any. */
-export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
-  const finder = new DuplicateFinder<Book>(existing);
+export function planAdd(existing: Book[], incoming: NewBook[], { bulk = false, backup = false }: AddOptions = {}): AddResult {
+  const mine = new DuplicateFinder<Book>(existing);
+  const fresh = new DuplicateFinder<Book>();
   const inCalibre = new Map(existing.flatMap((b) => (b.calibre ? [[b.calibre.id, b] as const] : [])));
   const now = new Date().toISOString();
   const added = new Map<string, Book>();
   const changes = new Map<string, { book: Book; kind: 'promoted' | 'updated' | 'linked' }>();
+  const matches: AddResult['matches'] = [];
   let skipped = 0;
+  /** In a backup, two copies of a book stand for two copies in the library. */
+  const used = new Set<Book>();
+  // Two entries in Calibre are two books, however alike they look.
+  const apart = (item: NewBook, b: Book | undefined) => (item.calibre && b?.calibre && b.calibre.id !== item.calibre.id ? undefined : b);
 
-  for (const item of incoming) {
-    const match = (item.calibre && inCalibre.get(item.calibre.id)) ?? finder.find(item);
+  for (const { separate, ...item } of incoming) {
+    const known = item.calibre && inCalibre.get(item.calibre.id);
+    const match = known ?? (separate ? undefined : (apart(item, mine.find(item, backup ? used : undefined)) ?? apart(item, fresh.find(item))));
     if (!match) {
+      const maybe = bulk && !backup && !separate ? apart(item, mine.findMaybe(item)) : undefined;
+      if (maybe && (maybe.status === 'owned' || item.status === 'wanted')) {
+        matches.push({ how: 'maybe', book: maybe });
+        skipped++;
+        continue;
+      }
       const book: Book = { ...item, id: crypto.randomUUID(), addedAt: item.addedAt ?? now };
-      finder.add(book);
+      if (!separate && !backup) fresh.add(book);
       added.set(book.id, book);
+      matches.push(undefined);
       continue;
     }
     if (added.has(match.id)) {
       if (item.status === 'owned') match.status = 'owned';
+      match.author ||= item.author;
+      if (!match.isbn && item.isbn) match.isbn = item.isbn;
+      matches.push({ how: 'repeat', book: match });
       skipped++;
       continue;
     }
+    matches.push({ how: 'same', book: match });
 
     const earlier = changes.get(match.id);
-    let book = earlier?.book ?? match;
+    let book = match;
     let kind = earlier?.kind;
     if (item.calibre && !book.calibre) {
       book = { ...book, calibre: item.calibre };
@@ -83,23 +116,32 @@ export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
       book = { ...book, also: item.also };
       kind ??= 'linked';
     }
-    if (book.status === 'wanted' && item.status === 'owned') {
+    // Details that were missing, such as the author of a book that had only a title.
+    const missing = { ...(!book.author && item.author && { author: item.author }), ...(!book.isbn && item.isbn && { isbn: item.isbn }), ...(!book.year && item.year && { year: item.year }) };
+    if (Object.keys(missing).length && !item.calibre) {
+      book = { ...book, ...missing };
+      if (missing.author) delete book.authorLookup;
+      kind ??= 'linked';
+    }
+    if (book.status === 'wanted' && item.status === 'owned' && !(bulk && book.statusChosen)) {
       book = {
         ...book,
-        isbn: book.isbn ?? item.isbn,
-        coverId: book.coverId ?? item.coverId,
-        year: book.year ?? item.year,
-        author: book.author || item.author,
+        ...(!book.coverId && item.coverId && { coverId: item.coverId }),
         status: 'owned',
       };
       kind = 'promoted';
     }
-    if (kind) changes.set(match.id, { book, kind });
+    used.add(book);
+    if (kind) {
+      changes.set(match.id, { book, kind });
+      mine.replace(match, book);
+      if (book.calibre) inCalibre.set(book.calibre.id, book);
+    }
     if (kind === earlier?.kind || kind === 'linked') skipped++;
   }
 
   const of = (kind: string) => [...changes.values()].filter((c) => c.kind === kind).map((c) => c.book);
-  return { added: [...added.values()], promoted: of('promoted'), updated: of('updated'), linked: of('linked'), skipped };
+  return { added: [...added.values()], promoted: of('promoted'), updated: of('updated'), linked: of('linked'), skipped, matches };
 }
 
 export class LibraryStore {
@@ -116,10 +158,17 @@ export class LibraryStore {
 
   get = (id: string) => this.db.get('books', id);
 
-  async add(incoming: NewBook[]): Promise<AddResult> {
-    const plan = planAdd(await this.all(), incoming);
-    await this.put([...plan.added, ...plan.promoted, ...plan.updated, ...plan.linked]);
-    return plan;
+  /** One at a time, so that two quick taps cannot add a book twice. */
+  private queue: Promise<unknown> = Promise.resolve();
+
+  add(incoming: NewBook[], options?: AddOptions): Promise<AddResult> {
+    const next = this.queue.then(async () => {
+      const plan = planAdd(await this.all(), incoming, options);
+      await this.put([...plan.added, ...plan.promoted, ...plan.updated, ...plan.linked]);
+      return plan;
+    });
+    this.queue = next.catch(() => {});
+    return next;
   }
 
   async put(books: Book[]) {

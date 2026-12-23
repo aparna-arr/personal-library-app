@@ -1,7 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { coverUrl } from '../lib/openlibrary';
-import { IN_APK } from '../platform';
+import { IN_APK, rememberPhotoUse, type PhotoUse } from '../platform';
 import type { BookInfo, Status } from '../lib/types';
 
 const PATHS = {
@@ -51,12 +51,17 @@ export const BookText = ({ book, year }: { book: BookInfo; year?: boolean }) => 
 );
 
 /** A panel that slides over the page. Closes with the back button, Escape, or a tap outside. */
-export function Sheet({ title, onClose, onBack, children }: { title: string; onClose: () => void; onBack?: () => void; children: ComponentChildren }) {
+export function Sheet({ title, onClose, onBack, question, children }: { title: string; onClose: () => void; onBack?: () => void; question?: ComponentChildren; children: ComponentChildren }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const [opener] = useState(() => document.activeElement);
   useEffect(() => {
     const dialog = ref.current!;
     if (!dialog.open) dialog.showModal();
-    return () => dialog.close();
+    return () => {
+      dialog.close();
+      // Go back to where the person was, but do not open the keyboard for it.
+      if (opener instanceof HTMLElement && !opener.matches('input[type=search], body')) setTimeout(() => !document.querySelector('dialog[open]') && opener.focus({ preventScroll: true }));
+    };
   }, []);
   return (
     <dialog
@@ -80,6 +85,7 @@ export function Sheet({ title, onClose, onBack, children }: { title: string; onC
             <Icon name="close" />
           </button>
         </header>
+        {question && <div class="question">{question}</div>}
         <div class="sheet-body">{children}</div>
       </div>
     </dialog>
@@ -96,7 +102,7 @@ export function StatusPicker({ value, onChange }: { value: Status; onChange: (s:
 }
 
 /** A button that opens the camera or the photo library. */
-export function PhotoButton({ onPhoto, camera, class: cls, children }: { onPhoto: (f: File) => void; camera?: boolean; class: string; children: ComponentChildren }) {
+export function PhotoButton({ onPhoto, use, camera, class: cls, children }: { onPhoto: (f: File) => void; use: PhotoUse; camera?: boolean; class: string; children: ComponentChildren }) {
   return (
     <label class={cls}>
       {children}
@@ -104,6 +110,7 @@ export function PhotoButton({ onPhoto, camera, class: cls, children }: { onPhoto
         type="file"
         accept="image/*"
         {...(camera ? { capture: 'environment' as const } : {})}
+        onClick={() => rememberPhotoUse(use)}
         onChange={(e) => {
           const file = e.currentTarget.files?.[0];
           e.currentTarget.value = '';
@@ -123,10 +130,23 @@ export function Progress({ label, fraction }: { label: string; fraction?: number
   );
 }
 
+/** Asks before unfinished work is lost. */
+export const Leaving = ({ text, leave, stay, onLeave, onStay }: { text: string; leave: string; stay: string; onLeave: () => void; onStay: () => void }) => (
+  <div class="verdict unknown" role="alert">
+    <div>
+      <p>{text}</p>
+      <div class="row">
+        <button class="secondary" onClick={onLeave}>{leave}</button>
+        <button class="primary" onClick={onStay}>{stay}</button>
+      </div>
+    </div>
+  </div>
+);
+
 export const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-export const readingLabel = (stage: 'loading' | 'reading') =>
-  stage === 'loading' ? (IN_APK ? 'Starting the text reader' : 'Getting the text reader. This happens once and takes about 45 MB.') : 'Reading the words in your photo';
+export const readingLabel = (stage: 'loading' | 'reading' | 'looking') =>
+  stage === 'looking' ? 'Looking for this book' : stage === 'loading' ? (IN_APK ? 'Starting the text reader' : 'Getting the text reader. This happens once and takes about 45 MB.') : 'Reading the words in your photo';
 
 export function LoadMore({ onVisible }: { onVisible: () => void }) {
   const ref = useRef<HTMLDivElement>(null);

@@ -2,17 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { DuplicateFinder } from '../lib/match';
 import { LibraryIndex } from '../lib/search';
 import { sortBooks, SORTS, type SortBy } from '../lib/sort';
-import type { AddResult, LibraryStore } from '../lib/store';
+import type { AddOptions, AddResult, LibraryStore } from '../lib/store';
+import { toIsbn13 } from '../lib/text';
 import type { Book, NewBook, Status } from '../lib/types';
 import { AuthorsSheet, useAuthorLookup } from './Authors';
 import { AddSheet, type AddMode } from './AddSheet';
+import { lostPhoto } from '../platform';
 import { BookSheet } from './BookSheet';
 import { CheckSheet } from './CheckSheet';
 import { SettingsSheet } from './SettingsSheet';
 import { BookText, Cover, Icon, LoadMore, PhotoButton, plural } from './parts';
 
 type Open =
-  | { sheet: 'add'; mode: AddMode; query?: string }
+  | { sheet: 'add'; mode: AddMode; query?: string; photo?: File }
   | { sheet: 'check'; file: File }
   | { sheet: 'book'; id: string }
   | { sheet: 'authors' }
@@ -45,17 +47,29 @@ export function App({ store }: { store: LibraryStore }) {
 
   const reload = useCallback(async () => setBooks(await store.all()), [store]);
   useEffect(() => void reload(), [reload]);
+  // Undo cannot be reached while a panel is open, so the time starts again when it closes.
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(undefined), 6000);
+    const timer = setTimeout(() => setToast(undefined), toast.undo ? 10_000 : 6000);
     return () => clearTimeout(timer);
-  }, [toast]);
+  }, [toast, !open]);
+
+  useEffect(() => {
+    const resume = () =>
+      void lostPhoto().then(
+        (p) => p && setOpen(p.use === 'shelf' ? { sheet: 'add', mode: 'shelf', photo: p.file } : { sheet: 'check', file: p.file }),
+        () => setToast({ text: 'The photo was lost. Take it again.' }),
+      );
+    window.photoArrived = resume;
+    resume();
+  }, []);
 
   // Searches the person is waiting for go first.
   const authors = useAuthorLookup(store, books, reload, open?.sheet === 'add' || open?.sheet === 'check');
   const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
   const searching = query.trim().length > 0;
-  const results = useMemo(() => index.search(query), [index, query]);
+  const { books: results, sure } = useMemo(() => index.find(query), [index, query]);
+  const isIsbn = /^[\d\sXx-]{10,17}$/.test(query.trim()) && !!toIsbn13(query);
   const near = useMemo(() => (searching && !results.length ? index.near(query) : []), [index, query, results]);
   const sorted = useMemo(() => sortBooks(books ?? [], sortBy), [books, sortBy]);
   // Search results stay in order of how well they match.
@@ -63,25 +77,43 @@ export function App({ store }: { store: LibraryStore }) {
   const count = (s: Status) => index.all.filter((b) => b.status === s).length;
   useEffect(() => setShown(PAGE), [query, filter, sortBy]);
 
-  const add = async (incoming: NewBook[]): Promise<AddResult> => {
+  // Clearing a search returns to the same place in the list.
+  const place = useRef({ y: 0, shown: PAGE });
+  const search = (next: string) => {
+    if (!searching && next.trim()) place.current = { y: scrollY, shown };
+    setQuery(next);
+    if (!next.trim() && searching) setReturning(true);
+  };
+  const [returning, setReturning] = useState(false);
+  useEffect(() => {
+    if (!returning) return;
+    if (shown < place.current.shown) return setShown(place.current.shown);
+    scrollTo(0, place.current.y);
+    setReturning(false);
+  }, [returning, shown]);
+
+  const add = async (incoming: NewBook[], options?: AddOptions): Promise<AddResult> => {
     const before = new Map((books ?? []).map((b) => [b.id, b]));
-    const result = await store.add(incoming);
+    const result = await store.add(incoming, options);
     // Ask the browser not to clear the library when space runs low.
     void navigator.storage?.persist?.();
     await reload();
     const changed = result.added.length + result.promoted.length;
     const updated = result.updated.length;
+    const filled = !changed && !updated ? result.linked.length : 0;
     setToast({
       text: changed
         ? incoming.length === 1
-          ? `Added ${incoming[0]!.title}`
+          ? `Added ${incoming[0]!.title}${incoming[0]!.status === 'wanted' ? ' to Want to read' : ''}`
           : `Added ${plural(changed, 'book')}${updated ? `, updated ${updated.toLocaleString()}` : ''}${result.skipped ? `. ${result.skipped.toLocaleString()} ${before.size ? 'already in your library' : 'repeated'}` : ''}`
         : updated
           ? `Updated ${plural(updated, 'book')}`
+          : filled && options?.bulk
+          ? `Filled in missing details of ${plural(filled, 'book')}`
           : incoming.length === 1
           ? 'That book is already in your library'
           : 'All of these are already in your library',
-      ...((changed || updated) && {
+      ...((changed || updated || filled) && {
         undo: async () => {
           await store.remove(result.added.map((b) => b.id));
           await store.put([...result.promoted, ...result.updated, ...result.linked].map((b) => before.get(b.id)!).filter(Boolean));
@@ -93,6 +125,8 @@ export function App({ store }: { store: LibraryStore }) {
   };
 
   const save = async (book: Book) => {
+    // Undoing an earlier step now could undo this one too.
+    setToast(undefined);
     await store.put([book]);
     await reload();
     const twin = new DuplicateFinder((books ?? []).filter((b) => b.id !== book.id)).find(book);
@@ -132,7 +166,7 @@ export function App({ store }: { store: LibraryStore }) {
     window.goBack = () => {
       if (guard.current?.()) return true;
       if (open) setOpen(open.sheet === 'add' && open.mode !== 'menu' && !open.query ? { sheet: 'add', mode: 'menu' } : undefined);
-      else if (query) setQuery('');
+      else if (query) search('');
       else return false;
       return true;
     };
@@ -165,7 +199,7 @@ export function App({ store }: { store: LibraryStore }) {
               spellcheck={false}
               enterkeyhint="search"
               value={query}
-              onInput={(e) => setQuery(e.currentTarget.value)}
+              onInput={(e) => search(e.currentTarget.value)}
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
             />
             {searching && (
@@ -173,7 +207,7 @@ export function App({ store }: { store: LibraryStore }) {
                 class="round"
                 aria-label="Clear search"
                 onClick={() => {
-                  setQuery('');
+                  search('');
                   input.current?.focus();
                 }}
               >
@@ -193,7 +227,7 @@ export function App({ store }: { store: LibraryStore }) {
           <>
             {searching ? (
               <p class="count" role="status">
-                {visible.length ? plural(visible.length, 'match', 'matches') : ''}
+                {!visible.length ? '' : sure ? plural(visible.length, 'match', 'matches') : `No exact match for “${query.trim()}”. Did you mean:`}
               </p>
             ) : (
               <div class="filters" role="group" aria-label="Show">
@@ -239,12 +273,15 @@ export function App({ store }: { store: LibraryStore }) {
                 ))}
               </ul>
             )}
+            {searching && !sure && visible.length > 0 && (
+              <button class="link" onClick={() => setOpen({ sheet: 'add', mode: 'title', query: query.trim() })}>None of these. Add “{query.trim()}”</button>
+            )}
             {visible.length > shown && <LoadMore onVisible={() => setShown((n) => n + PAGE)} />}
             {!visible.length &&
               (searching ? (
                 <section class="none">
-                  <h2>Not in your library</h2>
-                  <p>Nothing you own or want matches “{query.trim()}”.</p>
+                  <h2>{isIsbn ? 'No book with this ISBN' : 'Not in your library'}</h2>
+                  <p>{isIsbn ? 'None of your books has this ISBN. Many lists come without ISBNs, so search for the title too.' : `Nothing you own or want matches “${query.trim()}”.`}</p>
                   <button class="primary" onClick={() => setOpen({ sheet: 'add', mode: 'title', query: query.trim() })}>
                     <Icon name="plus" /> Add this book
                   </button>
@@ -277,7 +314,7 @@ export function App({ store }: { store: LibraryStore }) {
       {/* An empty library already shows every way to add books. */}
       {books.length > 0 && (
         <nav class="actions" ref={bar} aria-label="Actions">
-          <PhotoButton class="action strong" camera onPhoto={check}>
+          <PhotoButton use="check" class="action strong" camera onPhoto={check}>
             <Icon name="camera" /> Check a book
           </PhotoButton>
           <button class="action" onClick={() => setOpen({ sheet: 'add', mode: 'menu' })}>
@@ -291,6 +328,8 @@ export function App({ store }: { store: LibraryStore }) {
           key={open.mode + (open.query ?? '')}
           mode={open.mode}
           query={open.query ?? ''}
+          photo={open.photo}
+          guard={guard}
           books={books}
           onAdd={add}
           onClose={close}

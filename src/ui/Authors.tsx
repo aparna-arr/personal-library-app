@@ -21,8 +21,9 @@ const withAuthor = (book: Book, info: BookInfo): Book => ({
 /** Finds what is missing for one book. */
 async function complete(book: Book, signal: AbortSignal): Promise<{ lookup: AuthorLookup; info?: BookInfo; title?: string }> {
   if (book.isbn) {
-    const info = await lookupIsbn(book.isbn, signal);
-    if (info && (info.author || isOnlyIsbn(book))) {
+    const numbered = await lookupIsbn(book.isbn, signal);
+    const { otherTitles: _, ownTitle: __, ...info } = numbered ?? { title: '', author: '', otherTitles: [], ownTitle: false };
+    if (numbered && (info.author || isOnlyIsbn(book))) {
       return { lookup: { state: info.author ? 'found' : 'unknown', options: [info] }, info, ...(isOnlyIsbn(book) && { title: info.title }) };
     }
     if (isOnlyIsbn(book)) return { lookup: { state: 'unknown', options: [] } };
@@ -39,7 +40,11 @@ async function complete(book: Book, signal: AbortSignal): Promise<{ lookup: Auth
 /** Finds missing authors one by one while the app is open, and goes on where it stopped next time. */
 export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, reload: () => Promise<void>, paused: boolean) {
   const [failed, setFailed] = useState(false);
-  const next = failed || paused ? undefined : books?.find(needsLookup);
+  /** Books whose lookup went wrong. They wait for the next round, so that one of them cannot hold up the rest. */
+  const [later, setLater] = useState<ReadonlySet<string>>(new Set());
+  const failures = useRef(0);
+  const next = failed || paused ? undefined : books?.find((b) => needsLookup(b) && !later.has(b.id));
+  const again = failed || (!paused && !next && !!books?.some(needsLookup));
 
   useEffect(() => {
     if (!next) return;
@@ -47,6 +52,7 @@ export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, 
     void (async () => {
       try {
         const { lookup, info, title } = await complete(next, stop.signal);
+        failures.current = 0;
         // The book may have been edited or removed in the meantime.
         const now = await store.get(next.id);
         if (stop.signal.aborted) return;
@@ -56,22 +62,28 @@ export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, 
         }
         await reload();
       } catch {
-        if (!stop.signal.aborted) setFailed(true);
+        if (stop.signal.aborted) return;
+        setLater((old) => new Set(old).add(next.id));
+        if (++failures.current >= 3 || !navigator.onLine) setFailed(true);
       }
     })();
     return () => stop.abort();
   }, [next?.id, next?.title]);
 
   useEffect(() => {
-    if (!failed) return;
-    const again = () => setFailed(false);
-    const timer = setTimeout(again, RETRY);
-    addEventListener('online', again);
+    if (!again) return;
+    const retry = () => {
+      failures.current = 0;
+      setLater(new Set());
+      setFailed(false);
+    };
+    const timer = setTimeout(retry, RETRY);
+    addEventListener('online', retry);
     return () => {
       clearTimeout(timer);
-      removeEventListener('online', again);
+      removeEventListener('online', retry);
     };
-  }, [failed]);
+  }, [again]);
 
   const left = books?.filter(needsLookup).length ?? 0;
   const choose = books?.filter(needsChoice).length ?? 0;
@@ -80,8 +92,10 @@ export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, 
     ? ''
     : failed
       ? `Open Library cannot be reached. The app will look for ${plural(left, 'more author')} when it can.`
-      : `Looking for authors, ${left.toLocaleString()} to go`;
-  const note = choose ? `Choose the author of ${plural(choose, 'book')}` : waiting || (check ? `Check ${plural(check, 'author')} the app found` : '');
+      : again
+        ? `${plural(left, 'author')} could not be looked up just now. The app will try again.`
+        : `Looking for authors, ${left.toLocaleString()} to go`;
+  const note = choose ? `Choose the author of ${plural(choose, 'book')}${left ? `, ${left.toLocaleString()} still to look up` : ''}` : waiting || (check ? `Check ${plural(check, 'author')} the app found` : '');
   return { note, waiting };
 }
 

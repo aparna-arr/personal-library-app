@@ -97,9 +97,37 @@ export async function searchTitle(title: string, signal?: AbortSignal): Promise<
   return docs.filter((d) => d.title).map((d) => ({ ...toInfo(d), editions: d.edition_count ?? 1 }));
 }
 
-export async function lookupIsbn(isbn: string, signal?: AbortSignal): Promise<BookInfo | undefined> {
-  const [book] = await search({ q: `isbn:${isbn}` }, 1, signal);
-  return book && { ...book, isbn };
+/** A book found by its number, and the other titles it goes by. */
+export interface Numbered extends BookInfo {
+  otherTitles: string[];
+  /** Whether `title` is the one printed on this edition. If not, the book may be known here by another title. */
+  ownTitle: boolean;
+}
+
+interface EditionRecord {
+  title?: string;
+  subtitle?: string;
+}
+
+/**
+ * Finds a book by its number. A search gives the title of the first edition ever, which for a translation is in
+ * another language, so the title of the edition itself is asked for too.
+ */
+export async function lookupIsbn(isbn: string, signal?: AbortSignal): Promise<Numbered | undefined> {
+  const [work] = await search({ q: `isbn:${isbn}` }, 1, signal);
+  let edition: EditionRecord | undefined;
+  try {
+    const res = await request(`${HOST}/api/books?${new URLSearchParams({ bibkeys: `ISBN:${isbn}`, format: 'json', jscmd: 'data' })}`, 2, signal);
+    edition = ((await res.json()) as Record<string, EditionRecord>)[`ISBN:${isbn}`];
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!work) throw error;
+  }
+  const own = edition?.title && [edition.title, edition.subtitle].filter(Boolean).join(': ');
+  if (!work && !own) return undefined;
+  const title = own || work!.title;
+  const otherTitles = work && words(work.title).join() !== words(title).join() ? [work.title] : [];
+  return { author: '', ...work, title, isbn, otherTitles, ownTitle: !!own };
 }
 
 /**

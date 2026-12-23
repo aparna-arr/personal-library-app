@@ -19,6 +19,12 @@ export interface NewBook extends BookInfo {
   addedAt?: string;
   /** Set on books from Calibre: its id, and the details it had at the last import. */
   calibre?: { id: string; seen: BookInfo };
+  /** The person chose the status in this app, so an import does not change it. */
+  statusChosen?: true;
+  /** Always a book of its own, even when it looks like one in the library. */
+  separate?: true;
+  /** What a search for the missing author gave. */
+  authorLookup?: AuthorLookup;
 }
 
 export interface AuthorLookup {
@@ -30,6 +36,4 @@ export interface AuthorLookup {
 export interface Book extends NewBook {
   id: string;
   addedAt: string;
-  /** What a search for the missing author gave. */
-  authorLookup?: AuthorLookup;
 }
