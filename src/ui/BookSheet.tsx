@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useLayoutEffect, useState } from 'preact/hooks';
 import type { Book } from '../lib/types';
 import { Cover, Leaving, Sheet, StatusPicker } from './parts';
 
@@ -13,7 +13,7 @@ export function BookSheet({ book, onSave, onRemove, onClose, guard }: { guard: {
     setAsking(true);
     return true;
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     guard.current = hold;
     return () => {
       guard.current = undefined;

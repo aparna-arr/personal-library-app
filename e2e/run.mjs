@@ -287,6 +287,28 @@ await step('photo of an unknown book makes no claim', async () => {
   await shot('11-photo-unknown');
   await button('Close').click();
 });
+await step('goes back one screen at a time, also right after a tap, and asks before a list is lost', async () => {
+  const back = () => page.evaluate(() => window.goBack());
+  await button('Add books').click();
+  await button(/Paste a list/).click();
+  await back();
+  await button(/Import a file/).waitFor();
+  await button(/Paste a list/).click();
+  await page.locator('textarea').fill('Dune: The Graphic Novel by Frank Herbert\nWalden Two by B. F. Skinner');
+  await button('Review books').click();
+  await page.locator('dialog .picks input').first().uncheck();
+  await back();
+  await page.getByText('The choices you made in this list would be lost').waitFor();
+  await page.getByRole('button', { name: 'Leave', exact: true }).click();
+  await back();
+  await page.getByText('The books on this list are not added yet').waitFor();
+  await button('Stay here').click();
+  assert.match(await page.locator('textarea').inputValue(), /Walden Two/);
+  await back();
+  await page.getByRole('button', { name: 'Leave', exact: true }).click();
+  await back();
+  await page.locator('dialog').waitFor({ state: 'detached' });
+});
 await step('works with no connection once loaded', async () => {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload();

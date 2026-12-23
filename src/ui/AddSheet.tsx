@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { draftFromFile, draftFromPaste, draftFromTable, draftFromText, ImportError, type ImportDraft, type ShelfGroup } from '../lib/importers';
 import { DuplicateFinder } from '../lib/match';
 import { lookupIsbn, suggest } from '../lib/openlibrary';
@@ -56,7 +56,8 @@ export function AddSheet(props: Props) {
         })
       : go();
   const back = () => (work.current.back ? leave(work.current.back, work.current.choices ?? '') : leave(() => onMode('menu')));
-  useEffect(() => {
+  // Before painting, so that a quick press of the back button never acts on the previous screen.
+  useLayoutEffect(() => {
     guard.current = () => {
       if (leaving) setLeaving(undefined);
       else if (work.current.back || (mode !== 'menu' && !query)) back();
