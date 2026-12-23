@@ -2,8 +2,9 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import initSqlJs from 'sql.js';
 import { booksFromCalibreDb } from '../src/lib/calibre';
-import { decodeText, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
+import { decodeText, draftFromFile, draftFromPaste, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
 import { bestPhotoMatches, photoScore, sameBook, SURE } from '../src/lib/match';
+import { chooseAuthor } from '../src/lib/authors';
 import { authorKey, sortBooks } from '../src/lib/sort';
 import { LibraryIndex } from '../src/lib/search';
 import { LibraryStore, planAdd } from '../src/lib/store';
@@ -152,9 +153,9 @@ Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
   });
   it('uses every sheet that lists books', () => {
     const draft = draftFromSheets([
-      { name: 'Notes', rows: [['Read me']] },
-      { name: 'Shelf', rows: [['Title', 'Author'], ['Dune', 'Frank Herbert']] },
-      { name: 'Wishlist', rows: [['Title', 'Author'], ['Emma', 'Jane Austen']] },
+      { name: 'Notes', rows: [['Read me']], hiddenRows: [], hidden: false },
+      { name: 'Shelf', rows: [['Title', 'Author'], ['Dune', 'Frank Herbert']], hiddenRows: [], hidden: false },
+      { name: 'Wishlist', rows: [['Title', 'Author'], ['Emma', 'Jane Austen']], hiddenRows: [], hidden: false },
     ]);
     expect(draft.groups.map((g) => [g.name, g.status, g.books[0]!.title])).toEqual([['Shelf', 'owned', 'Dune'], ['Wishlist', 'wanted', 'Emma']]);
   });
@@ -302,5 +303,65 @@ describe('sorting', () => {
     expect(draftFromTable(parseCsv(toCsv([dune!]))).groups[0]!.books[0]!.addedAt).toBe(dune!.addedAt);
     const later = planAdd([book('Dune', 'Frank Herbert', { addedAt: '2026-12-22T00:00:00.000Z' })], incoming);
     expect([later.added.length, later.linked[0]!.addedAt]).toEqual([0, dune!.addedAt]);
+  });
+});
+
+describe('messy lists', () => {
+  const H = ['Title', 'Author'];
+  const rows = [['Dune', 'Frank Herbert'], ['Emma', 'Jane Austen'], ['Beloved', 'Toni Morrison'], ['Kindred', 'Octavia E. Butler']];
+  const owned = (d: ReturnType<typeof draftFromTable>) => d.groups.filter((g) => g.status === 'owned').flatMap((g) => g.books.map((b) => [b.title, b.author]));
+  const sheet = (name: string, list: string[][], hidden = false, hiddenRows: string[][] = []) => ({ name, rows: list, hidden, hiddenRows });
+
+  it.each([
+    ['totals', [H, ...rows, ['Total', '4'], ['Total books: 4', '']]],
+    ['headings', [H, ['FICTION', ''], ...rows]],
+    ['repeated column names', [H, ...rows.slice(0, 2), H, ...rows.slice(2)]],
+    ['formula results', [H, ...rows, ['0', '0'], ['0', '0']]],
+    ['other column names', [['Title of Book', 'Author Name(s)'], ...rows]],
+    ['a number column', [['No.', 'Title of Book', 'Author Name(s)'], ...rows.map((r, i) => [String(i + 1), ...r])]],
+    ['both in one column', [['Title / Author'], ...rows.map((r) => [r.join(' by ')])]],
+    ['both in one column with a comma', [['Title, Author'], ...rows.map((r) => [r.join(', ')])]],
+    ['authors as headings', [['Author', 'Title'], ...rows.flatMap(([t, a]) => [[a!, ''], ['', t!]])]],
+  ])('does not take %s for books', (_, table) => {
+    expect(owned(draftFromTable(table))).toEqual(rows);
+  });
+  it('uses each book once across sheets, and leaves out what is hidden', () => {
+    const draft = draftFromSheets([
+      sheet('All', [H, ...rows], false, [['Walden', 'Henry David Thoreau']]),
+      sheet('By author', [H, ...rows]),
+      sheet('Old', [H, ['Ulysses', 'James Joyce']], true),
+      sheet('Kinds', [['Name', 'Value'], ['Paperback', '1']]),
+    ]);
+    expect(owned(draft)).toEqual(rows);
+    expect(draft.groups.filter((g) => g.status === 'skip').map((g) => g.name)).toEqual(['All: Rows hidden in the file', 'Hidden sheet: Old']);
+  });
+  it.each([
+    ['one column', 'Title\nEat, Pray, Love\nDune\nThe Lion, the Witch and the Wardrobe', [['Eat, Pray, Love', ''], ['Dune', ''], ['The Lion, the Witch and the Wardrobe', '']]],
+    ['no column names', 'Eat, Pray, Love\nDune\nMe, Myself', [['Eat, Pray, Love', ''], ['Dune', ''], ['Me, Myself', '']]],
+    ['title and author', 'Title,Author\nEat, Pray, Love,Elizabeth Gilbert\nDune,Frank Herbert', [['Eat, Pray, Love', 'Elizabeth Gilbert'], ['Dune', 'Frank Herbert']]],
+    ['author last name first', 'Title,Author\nDune,Herbert, Frank\nEmma,Jane Austen', [['Dune', 'Frank Herbert'], ['Emma', 'Jane Austen']]],
+    ['author column first', 'Author,Title\nElizabeth Gilbert,Eat, Pray, Love', [['Eat, Pray, Love', 'Elizabeth Gilbert']]],
+    ['spaces between columns', 'Title, Author\nEat, Pray, Love, Elizabeth Gilbert\nDune, Frank Herbert', [['Eat, Pray, Love', 'Elizabeth Gilbert'], ['Dune', 'Frank Herbert']]],
+    ['quotes', 'Title,Author\n"Eat, Pray, Love",Elizabeth Gilbert', [['Eat, Pray, Love', 'Elizabeth Gilbert']]],
+    ['semicolons', 'Title;Author\nEat, Pray, Love;Elizabeth Gilbert', [['Eat, Pray, Love', 'Elizabeth Gilbert']]],
+  ])('keeps commas in titles: %s', async (_, text, expected) => {
+    expect(owned(await draftFromFile(new File([text], 'books.csv')))).toEqual(expected);
+    expect(owned(await draftFromFile(new File([text], 'books.txt')))).toEqual(expected);
+    expect(owned(draftFromPaste(text))).toEqual(expected);
+  });
+});
+
+describe('finding authors', () => {
+  const found = (title: string, author: string, editions: number) => ({ title, author, editions });
+  it('fills in a well-known book', () => {
+    const r = chooseAuthor('Dune', [found('Dune', 'Frank Herbert', 120), found('Dune', 'Someone Else', 2), found('Dune Messiah', 'Frank Herbert', 90)]);
+    expect([r.state, r.options[0]!.author]).toEqual(['found', 'Frank Herbert']);
+  });
+  it('asks when several books share the title', () => {
+    const r = chooseAuthor('The Gift', [found('The Gift', 'Vladimir Nabokov', 30), found('The Gift', 'Lewis Hyde', 20)]);
+    expect([r.state, r.options.length]).toEqual(['unsure', 2]);
+  });
+  it('does not guess from other titles', () => {
+    expect(chooseAuthor('Zorblax', [found('Zorblax Returns', 'A. Nobody', 9)]).state).toBe('unknown');
   });
 });

@@ -19,7 +19,15 @@ export interface NewBook extends BookInfo {
   calibre?: { id: string; seen: BookInfo };
 }
 
+export interface AuthorLookup {
+  /** `found` was filled in by the app and not yet looked at. `checked` was settled by the person. */
+  state: 'found' | 'unsure' | 'unknown' | 'checked';
+  options: BookInfo[];
+}
+
 export interface Book extends NewBook {
   id: string;
   addedAt: string;
+  /** What a search for the missing author gave. */
+  authorLookup?: AuthorLookup;
 }

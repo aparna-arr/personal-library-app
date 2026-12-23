@@ -1,4 +1,5 @@
 import { MAYBE, photoScore } from './match';
+import type { Edition } from './authors';
 import { withoutArticle, words } from './text';
 import type { BookInfo } from './types';
 
@@ -43,6 +44,16 @@ interface Doc {
   author_name?: string[];
   first_publish_year?: number;
   cover_i?: number;
+  edition_count?: number;
+}
+
+function toInfo(d: Doc): BookInfo {
+  return {
+    title: d.title!,
+    author: (d.author_name ?? []).slice(0, 3).join(', '),
+    ...(d.first_publish_year && { year: d.first_publish_year }),
+    ...(d.cover_i && d.cover_i > 0 && { coverId: d.cover_i }),
+  };
 }
 
 const cache = new Map<string, BookInfo[]>();
@@ -53,14 +64,7 @@ async function search(params: Record<string, string>, limit: number, signal?: Ab
   if (known) return known;
   const res = await request(url, tries, signal);
   const { docs = [] } = (await res.json()) as { docs?: Doc[] };
-  const books = docs
-    .filter((d) => d.title)
-    .map((d): BookInfo => ({
-      title: d.title!,
-      author: (d.author_name ?? []).slice(0, 3).join(', '),
-      ...(d.first_publish_year && { year: d.first_publish_year }),
-      ...(d.cover_i && d.cover_i > 0 && { coverId: d.cover_i }),
-    }));
+  const books = docs.filter((d) => d.title).map(toInfo);
   cache.set(url, books);
   return books;
 }
@@ -80,6 +84,17 @@ export async function suggest(query: string, signal?: AbortSignal): Promise<Book
     return title === typed ? 0 : title.startsWith(typed) ? 1 : 2;
   };
   return [...found].sort((a, b) => rank(a) - rank(b)).slice(0, 8);
+}
+
+/** Books with this title, for finding out who wrote it. */
+export async function searchTitle(title: string, signal?: AbortSignal): Promise<Edition[]> {
+  const bare = title.replace(/\([^)]*\)/g, ' ').split(/:\s/)[0]!;
+  const q = words(bare).join(' ') || words(title).join(' ');
+  if (!q) return [];
+  const params = new URLSearchParams({ title: q, fields: `${FIELDS},edition_count`, limit: '20' });
+  const res = await request(`${HOST}/search.json?${params}`, 2, signal);
+  const { docs = [] } = (await res.json()) as { docs?: Doc[] };
+  return docs.filter((d) => d.title).map((d) => ({ ...toInfo(d), editions: d.edition_count ?? 1 }));
 }
 
 export async function lookupIsbn(isbn: string, signal?: AbortSignal): Promise<BookInfo | undefined> {

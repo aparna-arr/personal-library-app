@@ -25,12 +25,16 @@ const CATALOG = [
   { title: 'Piranesi', author_name: ['Susanna Clarke'], first_publish_year: 2020 },
   { title: 'Piranesi', author_name: ['Susanna Clarke'], first_publish_year: 2021 },
   { title: 'Dune', author_name: ['Frank Herbert'], first_publish_year: 1965 },
-  { title: 'Emma', author_name: ['Jane Austen'], first_publish_year: 1815 },
+  { title: 'Emma', author_name: ['Jane Austen'], first_publish_year: 1815, edition_count: 900 },
+  { title: 'The Gift', author_name: ['Vladimir Nabokov'], first_publish_year: 1952, edition_count: 30 },
+  { title: 'The Gift', author_name: ['Lewis Hyde'], first_publish_year: 1983, edition_count: 20 },
+  { title: 'Eat, Pray, Love', author_name: ['Elizabeth Gilbert'], first_publish_year: 2006, edition_count: 80 },
 ];
 await context.route('https://covers.openlibrary.org/**', (r) => r.abort());
 await context.route('https://openlibrary.org/**', (r) => {
-  const q = new URL(r.request().url()).searchParams.get('q').toLowerCase().replace('*', '');
-  const docs = CATALOG.filter((d) => q.split(' ').every((w) => `${d.title} ${d.author_name}`.toLowerCase().includes(w)));
+  const params = new URL(r.request().url()).searchParams;
+  const q = (params.get('q') ?? params.get('title')).toLowerCase().replace('*', '');
+  const docs = CATALOG.filter((d) => q.split(' ').every((w) => `${d.title} ${d.author_name}`.toLowerCase().replaceAll(',', '').includes(w)));
   return r.fulfill({ json: { docs }, headers: { 'access-control-allow-origin': '*' } });
 });
 
@@ -107,7 +111,7 @@ await step('adds a pasted list, looks up an ISBN, and skips what is there', asyn
   await page.locator('textarea').fill('Dune by Frank Herbert\nEmma by Jane Austen\nMiddlemarch - George Eliot');
   await button('Review books').click();
   await page.getByText('1 already in your library').waitFor();
-  await button('Add 3 books').click();
+  await button('Add 2 books').click();
   await page.getByText('Added 2 books. 1 already in your library').waitFor();
   await button('Undo').click();
   await search.fill('middlemarch');
@@ -222,7 +226,7 @@ await step('imports a Calibre library, then updates from it', async () => {
   };
   await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred', 'Octavia E. Butler']]);
   await page.getByText('1 already in your library').waitFor();
-  await button('Add 2 books').click();
+  await button('Add 1 book').click();
   await button('Owned 6').waitFor();
   await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred: A Novel', 'Octavia E. Butler'], ['Walden', 'Henry David Thoreau']]);
   await page.getByText('1 new book, 1 changed in Calibre').waitFor();
@@ -236,6 +240,37 @@ await step('imports a Calibre library, then updates from it', async () => {
   await search.fill('');
   await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred: A Novel', 'Octavia E. Butler']]);
   await page.getByText('1 book from an earlier import is not in this file').waitFor();
+  await button('Close').click();
+});
+await step('imports titles without authors, finds the authors, and asks when unsure', async () => {
+  await button('Add books').click();
+  await button(/Import a file/).click();
+  await page.locator('dialog input[type=file]').setInputFiles('e2e/fixtures/titles.xls');
+  await page.getByText('3 books have no author').waitFor();
+  await shot('15-titles');
+  await page.locator('dialog .picks input').last().uncheck();
+  await button('Add 2 books').click();
+  await button('Choose the author of 1 book').click({ timeout: 15_000 });
+  await page.getByText('Found for you').waitFor();
+  await fits('authors');
+  await shot('16-authors');
+  await button(/Lewis Hyde/).click();
+  await button('These are right').click();
+  await page.getByText('All done').waitFor();
+  await button('Close').click();
+  await search.fill('gilbert');
+  await page.locator('main .badge.owned').waitFor();
+  await search.fill('');
+});
+await step('shows and scrolls every book of a long list', async () => {
+  await button('Add books').click();
+  await button(/Import a file/).click();
+  const csv = 'Title,Author\n' + Array.from({ length: 300 }, (_, i) => `Book ${i}, and more,Writer ${i}`).join('\n');
+  await page.locator('dialog input[type=file]').setInputFiles({ name: 'long.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+  await button('Add 300 books').waitFor();
+  await shot('17-long');
+  for (let i = 0; i < 20; i++) await page.locator('.sheet-body').evaluate((el) => el.scrollTo(0, el.scrollHeight)).then(() => page.waitForTimeout(40));
+  await page.getByText('Book 299, and more').waitFor();
   await button('Close').click();
 });
 await step('photo of a book that is not in the library', async () => {
@@ -260,7 +295,7 @@ await step('works with no connection once loaded', async () => {
   await server.close();
   await context.setOffline(true);
   await page.reload();
-  await button('Owned 7').waitFor();
+  await button('Owned 9').waitFor();
   await camera.setInputFiles(await cover('Island of the Blue Dolphins', "Scott O'Dell"));
   await page.getByText('You own this').waitFor({ timeout: 60_000 });
   await context.setOffline(false);

@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { draftFromFile, draftFromTable, draftFromText, ImportError, type ImportDraft, type ShelfGroup } from '../lib/importers';
+import { draftFromFile, draftFromPaste, draftFromTable, draftFromText, ImportError, type ImportDraft, type ShelfGroup } from '../lib/importers';
 import { DuplicateFinder } from '../lib/match';
 import { lookupIsbn, suggest } from '../lib/openlibrary';
 import { identifySpines, loadPhoto, readShelf, type Spine } from '../lib/photo';
 import { planAdd, type AddResult } from '../lib/store';
 import type { Book, BookInfo, NewBook, Status } from '../lib/types';
 import { AddChoices, Badge } from './App';
-import { BookText, Cover, Icon, PhotoButton, plural, Progress, readingLabel, Sheet, StatusPicker } from './parts';
+import { BookText, Cover, Icon, LoadMore, PhotoButton, plural, Progress, readingLabel, Sheet, StatusPicker } from './parts';
 
 export type AddMode = 'menu' | 'title' | 'shelf' | 'file' | 'text';
 
@@ -151,24 +151,29 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
 function AddFile(props: Props) {
   const [draft, setDraft] = useState<ImportDraft>();
   const [error, setError] = useState('');
+  const [reading, setReading] = useState(false);
   const pick = async (file?: File) => {
     if (!file) return;
     setError('');
+    setReading(true);
     try {
       const d = await draftFromFile(file);
       if (d.groups.length || d.table) setDraft(d);
       else setError('No books were found in this file.');
     } catch (e) {
-      setError(e instanceof ImportError ? e.message : 'This file could not be read. Try saving it as CSV first.');
+      setError(e instanceof ImportError ? e.message : `This file could not be opened. The reason given was: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setReading(false);
     }
   };
   if (draft) return <Review {...props} draft={draft} onDraft={setDraft} />;
+  if (reading) return <Progress label="Reading your file" />;
   return (
     <>
       <label class="drop" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); void pick(e.dataTransfer?.files[0]); }}>
         <Icon name="file" />
         <strong>Choose a file</strong>
-        <small>CSV, Excel (.xlsx), Calibre (metadata.db) or plain text</small>
+        <small>Excel, CSV, Calibre (metadata.db) or plain text</small>
         <input type="file" accept=".db,.csv,.tsv,.txt,.xlsx,.xls,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" onChange={(e) => pick(e.currentTarget.files?.[0])} />
       </label>
       {error && <p class="error" role="alert">{error}</p>}
@@ -199,37 +204,74 @@ function AddText(props: Props) {
         One book on each line
         <textarea rows={9} value={text} placeholder={'Dune by Frank Herbert\nBeloved - Toni Morrison\nPiranesi'} onInput={(e) => setText(e.currentTarget.value)} />
       </label>
-      <button class="primary wide" disabled={!text.trim()} onClick={() => setDraft(draftFromText(text))}>Review books</button>
+      <button class="primary wide" disabled={!text.trim()} onClick={() => setDraft(draftFromPaste(text))}>Review books</button>
     </>
   );
 }
 
 const SOURCES = { goodreads: 'Goodreads export', storygraph: 'StoryGraph export', library: 'My Library backup', calibre: 'Calibre library', table: 'Spreadsheet', text: 'Text list' };
 
+const FIRST = 5;
+const MORE = 60;
+
+/** Every book in a group, a few at a time, each with a tick to leave it out. */
+function BookList({ books, off, onToggle, open }: { books: ShelfGroup['books']; off: ReadonlySet<object>; onToggle?: ((b: object) => void) | undefined; open: boolean }) {
+  const [shown, setShown] = useState(open || books.length <= FIRST + 2 ? MORE : FIRST);
+  return (
+    <>
+      <ul class="picks">
+        {books.slice(0, shown).map((b, i) => (
+          <li key={i}>
+            <label>
+              {onToggle && <input type="checkbox" checked={!off.has(b)} onChange={() => onToggle(b)} />}
+              <BookText book={b} />
+            </label>
+          </li>
+        ))}
+      </ul>
+      {books.length > shown &&
+        (shown === FIRST ? (
+          <button class="link" onClick={() => setShown(MORE)}>Show all {books.length.toLocaleString()}</button>
+        ) : (
+          <LoadMore onVisible={() => setShown((n) => n + MORE)} />
+        ))}
+    </>
+  );
+}
+
 /** Shows what an import will do before it happens. */
 function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: ImportDraft; onDraft: (d: ImportDraft) => void }) {
   const [busy, setBusy] = useState<number>();
-  const finder = useMemo(() => new DuplicateFinder(books), [books]);
+  const [off, setOff] = useState<ReadonlySet<object>>(new Set());
+  const toggle = (book: object) =>
+    setOff((old) => {
+      const next = new Set(old);
+      if (!next.delete(book)) next.add(book);
+      return next;
+    });
   const setStatus = (group: ShelfGroup, status: ShelfGroup['status']) =>
     onDraft({ ...draft, groups: draft.groups.map((g) => (g === group ? { ...g, status } : g)) });
-  const chosen = draft.groups.filter((g) => g.status !== 'skip');
-  const total = chosen.reduce((n, g) => n + g.books.length, 0);
-  const have = useMemo(() => chosen.reduce((n, g) => n + g.books.filter((b) => finder.find(b)).length, 0), [draft, finder]);
-
+  const list = useMemo(
+    () => draft.groups.flatMap((g) => (g.status === 'skip' ? [] : g.books.filter((b) => !off.has(b)).map((b): NewBook => ({ ...b, status: g.status as Status })))),
+    [draft, off],
+  );
+  // Work out what will really change, so the numbers here are the numbers the person ends up with.
+  const plan = useMemo(() => planAdd(books, list), [books, list]);
+  const added = plan.added.length + plan.promoted.length;
+  const have = useMemo(() => {
+    const finder = new DuplicateFinder(books);
+    return list.filter((b) => finder.find(b)).length - plan.promoted.length;
+  }, [books, list, plan]);
+  const repeated = list.length - have - added;
+  const noAuthor = plan.added.filter((b) => !b.author && !b.isbn).length;
   // Importing from Calibre again is an update, so say what it will change.
-  const update = useMemo(() => {
-    if (draft.source !== 'calibre' || !books.some((b) => b.calibre)) return undefined;
-    const plan = planAdd(books, chosen.flatMap((g) => g.books.map((b) => ({ ...b, status: g.status as Status }))));
+  const isUpdate = draft.source === 'calibre' && books.some((b) => b.calibre);
+  const gone = useMemo(() => {
     const inFile = new Set(draft.groups.flatMap((g) => g.books.map((b) => b.calibre?.id)));
-    return {
-      added: plan.added.length + plan.promoted.length,
-      changed: plan.updated.length,
-      gone: books.filter((b) => b.calibre && !inFile.has(b.calibre.id)).length,
-    };
+    return isUpdate ? books.filter((b) => b.calibre && !inFile.has(b.calibre.id)).length : 0;
   }, [draft, books]);
 
   const finish = async () => {
-    const list: NewBook[] = chosen.flatMap((g) => g.books.map((b) => ({ ...b, status: g.status as Status })));
     // Lines that hold only an ISBN need their title looked up.
     const bare = list.filter((b) => b.isbn && b.title === `ISBN ${b.isbn}`);
     for (const [i, b] of bare.entries()) {
@@ -245,16 +287,18 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
     onClose();
   };
   const table = draft.table;
-  const choose = (titleColumn: number, authorColumn: number) => onDraft(draftFromTable(table!.rows, { titleColumn, authorColumn }));
+  const choose = (titleColumn: number, authorColumn: number) => onDraft(draftFromTable(table!.rows, { titleColumn, authorColumn }, table!.hiddenRows));
 
   if (busy !== undefined) return <Progress label="Looking up titles for your ISBNs" fraction={busy} />;
   return (
     <>
       <p class="hint">
         {SOURCES[draft.source]} with {plural(draft.groups.reduce((n, g) => n + g.books.length, 0), 'book')}.
-        {update && ` ${plural(update.added, 'new book')}, ${update.changed.toLocaleString()} changed in Calibre.`}
-        {!!update?.gone && ` ${plural(update.gone, 'book')} from an earlier import ${update.gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
-        {!update && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
+        {isUpdate && ` ${plural(added, 'new book')}, ${plan.updated.length.toLocaleString()} changed in Calibre.`}
+        {gone > 0 && ` ${plural(gone, 'book')} from an earlier import ${gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
+        {!isUpdate && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
+        {!isUpdate && repeated > 0 && ` ${plural(repeated, 'row')} ${repeated === 1 ? 'repeats' : 'repeat'} another book in the file and will be added once.`}
+        {noAuthor > 0 && ` ${plural(noAuthor, 'book')} ${noAuthor === 1 ? 'has' : 'have'} no author. The app will look for ${noAuthor === 1 ? 'it' : 'them'} after you add ${noAuthor === 1 ? 'it' : 'them'}, and you can check what it finds.`}
         {draft.unreadable > 0 && ` ${plural(draft.unreadable, 'row')} had no title and will be left out.`}
       </p>
       {table && (
@@ -268,7 +312,7 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
           <label class="field grow">
             Author is in
             <select value={table.authorColumn} onChange={(e) => choose(table.titleColumn, Number(e.currentTarget.value))}>
-              <option value={-1}>No author column</option>
+              <option value={-1}>None</option>
               {table.header.map((h, i) => <option key={i} value={i}>{h}</option>)}
             </select>
           </label>
@@ -282,13 +326,14 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
             <button aria-pressed={g.status === 'wanted'} onClick={() => setStatus(g, 'wanted')}>Want to read</button>
             <button aria-pressed={g.status === 'skip'} onClick={() => setStatus(g, 'skip')}>Leave out</button>
           </div>
-          <ul class="sample">
-            {g.books.slice(0, 4).map((b, i) => <li key={i}><strong>{b.title}</strong>{b.author && ` by ${b.author}`}</li>)}
-            {g.books.length > 4 && <li>and {(g.books.length - 4).toLocaleString()} more</li>}
-          </ul>
+          <BookList books={g.books} off={off} onToggle={g.status === 'skip' ? undefined : toggle} open={draft.groups.length === 1} />
         </section>
       ))}
-      <button class="primary wide stick" disabled={!total} onClick={finish}>{update ? 'Update library' : `Add ${plural(total, 'book')}`}</button>
+<div class="stick">
+        <button class="primary wide" disabled={!list.length} onClick={finish}>
+          {isUpdate ? 'Update library' : added || !list.length ? `Add ${plural(added, 'book')}` : 'Nothing new to add'}
+        </button>
+      </div>
     </>
   );
 }

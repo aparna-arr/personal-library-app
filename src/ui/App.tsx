@@ -3,16 +3,18 @@ import { LibraryIndex } from '../lib/search';
 import { sortBooks, SORTS, type SortBy } from '../lib/sort';
 import type { AddResult, LibraryStore } from '../lib/store';
 import type { Book, NewBook, Status } from '../lib/types';
+import { AuthorsSheet, useAuthorLookup } from './Authors';
 import { AddSheet, type AddMode } from './AddSheet';
 import { BookSheet } from './BookSheet';
 import { CheckSheet } from './CheckSheet';
 import { SettingsSheet } from './SettingsSheet';
-import { BookText, Cover, Icon, PhotoButton, plural } from './parts';
+import { BookText, Cover, Icon, LoadMore, PhotoButton, plural } from './parts';
 
 type Open =
   | { sheet: 'add'; mode: AddMode; query?: string }
   | { sheet: 'check'; file: File }
   | { sheet: 'book'; id: string }
+  | { sheet: 'authors' }
   | { sheet: 'settings' };
 
 interface Toast {
@@ -46,6 +48,8 @@ export function App({ store }: { store: LibraryStore }) {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  // Searches the person is waiting for go first.
+  const authors = useAuthorLookup(store, books, reload, open?.sheet === 'add' || open?.sheet === 'check');
   const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
   const searching = query.trim().length > 0;
   const results = useMemo(() => index.search(query), [index, query]);
@@ -87,6 +91,19 @@ export function App({ store }: { store: LibraryStore }) {
   const save = async (book: Book) => {
     await store.put([book]);
     await reload();
+  };
+
+  const saveAll = async (changed: Book[]) => {
+    await store.put(changed);
+    await reload();
+  };
+
+  const removeAll = async () => {
+    const all = await store.all();
+    await store.remove(all.map((b) => b.id));
+    await reload();
+    setOpen(undefined);
+    setToast({ text: `Removed ${plural(all.length, 'book')}`, undo: () => saveAll(all) });
   };
 
   const remove = async (book: Book) => {
@@ -173,6 +190,12 @@ export function App({ store }: { store: LibraryStore }) {
                 </button>
               </div>
             )}
+            {!searching && authors.note && (
+              <button class="notice" onClick={() => setOpen({ sheet: 'authors' })}>
+                <span>{authors.note}</span>
+                <Icon name="next" />
+              </button>
+            )}
             {!searching && visible.length > 1 && (
               <label class="sort">
                 Sort by
@@ -255,7 +278,8 @@ export function App({ store }: { store: LibraryStore }) {
         />
       )}
       {openBook && <BookSheet key={openBook.id} book={openBook} onSave={save} onRemove={remove} onClose={close} />}
-      {open?.sheet === 'settings' && <SettingsSheet books={books} onClose={close} />}
+      {open?.sheet === 'authors' && <AuthorsSheet books={books} note={authors.waiting} onSave={saveAll} onClose={close} />}
+      {open?.sheet === 'settings' && <SettingsSheet books={books} onRemoveAll={removeAll} onClose={close} />}
 
       {toast && (
         <div class="toast" role="status" popover="manual" ref={(el) => {
@@ -308,14 +332,4 @@ export function AddChoices({ onPick }: { onPick: (mode: AddMode) => void }) {
       ))}
     </ul>
   );
-}
-
-function LoadMore({ onVisible }: { onVisible: () => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const observer = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && onVisible(), { rootMargin: '800px' });
-    observer.observe(ref.current!);
-    return () => observer.disconnect();
-  });
-  return <div ref={ref} class="load-more" />;
 }

@@ -15,6 +15,7 @@ const PATHS = {
   file: 'M7 3h7l4 4v14H7ZM14 3v4h4',
   list: 'M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01',
   back: 'M15 5l-7 7 7 7',
+  next: 'M9 5l7 7-7 7',
 };
 
 export const Icon = ({ name }: { name: keyof typeof PATHS }) => (
@@ -126,3 +127,13 @@ export const plural = (n: number, one: string, many = one + 's') => `${n.toLocal
 
 export const readingLabel = (stage: 'loading' | 'reading') =>
   stage === 'loading' ? (IN_APK ? 'Starting the text reader' : 'Getting the text reader. This happens once and takes about 45 MB.') : 'Reading the words in your photo';
+
+export function LoadMore({ onVisible }: { onVisible: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const observer = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && onVisible(), { rootMargin: '800px' });
+    observer.observe(ref.current!);
+    return () => observer.disconnect();
+  });
+  return <div ref={ref} class="load-more" />;
+}

@@ -110,6 +110,8 @@ export class LibraryStore {
 
   all = () => this.db.getAll('books');
 
+  get = (id: string) => this.db.get('books', id);
+
   async add(incoming: NewBook[]): Promise<AddResult> {
     const plan = planAdd(await this.all(), incoming);
     await this.put([...plan.added, ...plan.promoted, ...plan.updated, ...plan.linked]);

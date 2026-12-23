@@ -5,8 +5,9 @@ import { prepareReader } from '../ocr/client';
 import { IN_APK, saveCsv } from '../platform';
 import { plural, Progress, readingLabel, Sheet } from './parts';
 
-export function SettingsSheet({ books, onClose }: { books: Book[]; onClose: () => void }) {
+export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; onRemoveAll: () => void; onClose: () => void }) {
   const [reader, setReader] = useState<number | 'ready' | 'failed'>();
+  const [sure, setSure] = useState(false);
   const download = () => saveCsv(`my-library-${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + toCsv(books));
   const prepare = async () => {
     setReader(0);
@@ -46,6 +47,20 @@ export function SettingsSheet({ books, onClose }: { books: Book[]; onClose: () =
           Photos are read on this device and never uploaded. To look up new books and covers, the app sends the title, author or ISBN to <a href="https://openlibrary.org" target="_blank" rel="noreferrer">Open Library</a>.
         </p>
       </section>
+      {books.length > 0 && (
+        <section class="setting">
+          <h3>Start again</h3>
+          <p>Remove every book from this app, for example after an import that went wrong. Save a copy first if you may want them back.</p>
+          {sure ? (
+            <div class="row">
+              <button class="secondary" onClick={() => setSure(false)}>Keep my books</button>
+              <button class="danger" onClick={onRemoveAll}>Yes, remove {plural(books.length, 'book')}</button>
+            </div>
+          ) : (
+            <button class="secondary" onClick={() => setSure(true)}>Remove all books</button>
+          )}
+        </section>
+      )}
     </Sheet>
   );
 }
