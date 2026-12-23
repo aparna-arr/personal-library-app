@@ -4,6 +4,8 @@ export interface BookInfo {
   title: string;
   /** One or more names, separated by commas. */
   author: string;
+  /** Further names from an import, such as co-authors. */
+  also?: string;
   /** Always ISBN-13, digits only. */
   isbn?: string;
   year?: number;

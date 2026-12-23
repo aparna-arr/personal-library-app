@@ -16,6 +16,66 @@ export function normalize(s: string): string {
 
 export const words = (s: string): string[] => normalize(s).split(' ').filter(Boolean);
 
+const UNITS = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+
+/** Writes numbers one way: "nineteen eighty four" becomes "1984" and "slaughterhouse five" becomes "slaughterhouse 5". */
+export function withDigits(tokens: string[]): string[] {
+  const out: string[] = [];
+  let i = 0;
+  /** Reads a number below 100. */
+  const small = (): number | undefined => {
+    const ten = TENS.indexOf(tokens[i] ?? '');
+    if (ten >= 0) {
+      i++;
+      const unit = UNITS.indexOf(tokens[i] ?? '');
+      if (unit > 0 && unit < 10) {
+        i++;
+        return (ten + 2) * 10 + unit;
+      }
+      return (ten + 2) * 10;
+    }
+    const unit = UNITS.indexOf(tokens[i] ?? '');
+    if (unit < 0) return undefined;
+    i++;
+    return unit;
+  };
+  while (i < tokens.length) {
+    let value = small();
+    if (value === undefined) {
+      out.push(tokens[i++]!);
+      continue;
+    }
+    if (tokens[i] === 'hundred' || tokens[i] === 'thousand') {
+      value *= tokens[i++] === 'hundred' ? 100 : 1000;
+      const more = small();
+      if (more !== undefined) value += more;
+    } else if (value >= 10 && value < 100) {
+      // Years are read in two halves.
+      const start = i;
+      const half = small();
+      if (half !== undefined && half >= 10) value = value * 100 + half;
+      else i = start;
+    }
+    out.push(String(value));
+  }
+  return out;
+}
+
+const NOT_NAMES = new Set('mr mrs ms dr the a an and or of in on to at for with from my your his her our their edition volume vol book part novel stories series'.split(' '));
+
+/** Whether words look like a person: "Jane Austen", "J.R.R. Tolkien", "Ursula K. Le Guin". */
+export function looksLikeName(s: string): boolean {
+  const parts = s.trim().split(/\s+/);
+  return (
+    parts.length >= 2 &&
+    parts.length <= 5 &&
+    /^\p{Lu}/u.test(parts[0]!) &&
+    /^\p{Lu}/u.test(parts.at(-1)!) &&
+    parts.every((p) => /^(\p{L}[\p{L}.'’-]*)$/u.test(p) && (/^\p{Lu}/u.test(p) || /^(de|la|le|du|van|von|der|den|di|da|del|bin|al)$/.test(p)) && !NOT_NAMES.has(p.toLowerCase().replace(/\.$/, '')))
+  );
+}
+
 const ARTICLES = new Set(['a', 'an', 'the']);
 export const withoutArticle = (tokens: string[]) =>
   tokens.length > 1 && ARTICLES.has(tokens[0]!) ? tokens.slice(1) : tokens;

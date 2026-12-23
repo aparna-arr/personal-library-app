@@ -2,7 +2,7 @@ import { prepareZXingModule, BarcodeDetector } from 'barcode-detector/ponyfill';
 import zxingUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
 import { readText, type OcrProgress } from '../ocr/client';
 import type { Pixels, TextGroup } from '../ocr/engine';
-import { bestPhotoMatches, DuplicateFinder, SURE } from './match';
+import { bestPhotoMatches, DuplicateFinder, explainsCover, SURE, withoutTaglines } from './match';
 import { identify, lookupIsbn } from './openlibrary';
 import { toIsbn13, words } from './text';
 import type { Book, BookInfo } from './types';
@@ -100,17 +100,20 @@ export async function checkBook(photo: Photo, library: Book[], onProgress: OcrPr
   const groups = await readText(photo.pixels, 960, onProgress);
   signal.throwIfAborted();
   // The title and author are usually the largest words in the photo.
-  const lines = groups.flatMap((g) => g.lines).sort((a, b) => b.box.short - a.box.short);
+  const lines = withoutTaglines(groups.flatMap((g) => g.lines.map((l) => ({ text: l.text, size: l.box.short })))).sort((a, b) => b.size - a.size);
   const text = lines.map((l) => l.text).join(' ');
   if (!words(text).length) return { kind: 'unknown', text: '', offline };
+  const shortText = lines.slice(0, 5).map((l) => l.text).join(' ');
   const matches = bestPhotoMatches(text, library, 4);
   const [best, second] = matches;
-  if (best && best.score >= SURE && (!second || best.score - second.score > 0.03)) return { kind: 'match', book: best.book };
-  if (best && best.score >= SURE) return { kind: 'maybe', books: matches.map((m) => m.book), text };
+  // Never claim a book is owned while large words on the cover are unexplained.
+  const fits = matches.filter((m) => m.score >= SURE && explainsCover(lines, m.book));
+  if (best && fits[0] === best && (!second || best.score - second.score > 0.03 || fits.length === 1)) return { kind: 'match', book: best.book };
+  if (fits.length) return { kind: 'maybe', books: matches.map((m) => m.book), text: shortText };
   try {
     const top = (n: number) => lines.slice(0, n).map((l) => l.text).join(' ');
-    const found = await identify(top(6), [top(2), top(3)], signal);
-    if (found && found.score >= SURE) {
+    const found = await identify(top(6), [top(2), top(3), top(1)], signal);
+    if (found && found.score >= SURE && explainsCover(lines, found.book)) {
       const other = finder.find(found.book);
       return other ? { kind: 'match', book: other } : { kind: 'absent', book: found.book };
     }
@@ -118,8 +121,8 @@ export async function checkBook(photo: Photo, library: Book[], onProgress: OcrPr
     signal.throwIfAborted();
     offline = true;
   }
-  if (matches.length) return { kind: 'maybe', books: matches.map((m) => m.book), text };
-  return { kind: 'unknown', text: lines.slice(0, 5).map((l) => l.text).join(' '), offline };
+  if (matches.length) return { kind: 'maybe', books: matches.map((m) => m.book), text: shortText };
+  return { kind: 'unknown', text: shortText, offline };
 }
 
 export interface Spine {

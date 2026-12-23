@@ -1,4 +1,4 @@
-import type { SheetRows } from './spreadsheet';
+import { fillDown, type Merge, type SheetRows } from './spreadsheet';
 
 /** Thrown for files that are recognised but cannot be read, with the reason. */
 export class XlsError extends Error {
@@ -53,6 +53,7 @@ export function readXls(bytes: Uint8Array): SheetRows[] {
   return sheets.map(({ name, at: start, hidden }) => {
     const rows: string[][] = [];
     const hiddenRows = new Set<number>();
+    const merges: Merge[] = [];
     const put = (r: number, c: number, value: string) => {
       const row = (rows[r] ??= []);
       while (row.length < c) row.push('');
@@ -62,7 +63,12 @@ export function readXls(bytes: Uint8Array): SheetRows[] {
     for (const { type, at, size } of records(view, start)) {
       const u16 = (offset: number) => view.getUint16(at + offset, true);
       if (type === 0xfd) put(u16(0), u16(2), strings[view.getUint32(at + 6, true)] ?? '');
-      else if (type === 0x204) put(u16(0), u16(2), new TextReader(view, [{ from: at + 6, to: at + size }]).read(2));
+      else if (type === 0xe5) {
+        for (let i = 0; i < u16(0); i++) {
+          const o = 2 + i * 8;
+          if (u16(o + 4) === u16(o + 6)) merges.push({ top: u16(o), bottom: u16(o + 2), column: u16(o + 4) });
+        }
+      } else if (type === 0x204) put(u16(0), u16(2), new TextReader(view, [{ from: at + 6, to: at + size }]).read(2));
       else if (type === 0x203) put(u16(0), u16(2), number(view.getFloat64(at + 6, true), u16(4)));
       else if (type === 0x27e) put(u16(0), u16(2), number(smallNumber(view.getInt32(at + 6, true)), u16(4)));
       else if (type === 0xbd) {
@@ -77,6 +83,7 @@ export function readXls(bytes: Uint8Array): SheetRows[] {
         waiting = undefined;
       } else if (type === 0x208 && u16(12) & 0x20) hiddenRows.add(u16(0));
     }
+    for (const merge of merges) fillDown(rows, merge);
     const filled = Array.from(rows, (row, r) => ({ row: row ?? [], hidden: hiddenRows.has(r) })).filter(({ row }) => row.some((c) => c.trim()));
     return {
       name,

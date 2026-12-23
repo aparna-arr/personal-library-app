@@ -122,7 +122,7 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
         />
       </div>
       <StatusPicker value={status} onChange={setStatus} />
-      {state === 'loading' && !found.length && <p class="hint" role="status">Looking for books</p>}
+      {state === 'loading' && <p class="hint" role="status">Looking for books</p>}
       {state === 'failed' && <p class="error" role="alert">Open Library could not be reached. You can still type the book in yourself.</p>}
       {state === 'done' && !found.length && <p class="hint" role="status">No books found for “{query.trim()}”.</p>}
       <ul class={`books${state === 'loading' ? ' stale' : ''}`}>
@@ -133,7 +133,7 @@ function AddByTitle({ query: initial, books, onAdd }: Props) {
               {have && !(have.status === 'wanted' && status === 'owned') ? (
                 <div class="book still"><Cover book={b} /><BookText book={b} year /><Badge status={have.status} /></div>
               ) : (
-                <button class="book" onClick={() => onAdd([{ ...b, status }])} aria-label={`Add ${b.title} by ${b.author}`}>
+                <button class="book" disabled={state === 'loading'} onClick={() => onAdd([{ ...b, status }])} aria-label={`Add ${b.title} by ${b.author}`}>
                   <Cover book={b} />
                   <BookText book={b} year />
                   <span class="add-mark"><Icon name="plus" /></span>
@@ -293,7 +293,7 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
   return (
     <>
       <p class="hint">
-        {SOURCES[draft.source]} with {plural(draft.groups.reduce((n, g) => n + g.books.length, 0), 'book')}.
+        {SOURCES[draft.source]} with {plural(draft.groups.reduce((n, g) => n + (g.status === 'skip' ? 0 : g.books.length), 0), 'book')}.
         {isUpdate && ` ${plural(added, 'new book')}, ${plan.updated.length.toLocaleString()} changed in Calibre.`}
         {gone > 0 && ` ${plural(gone, 'book')} from an earlier import ${gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
         {!isUpdate && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
@@ -301,8 +301,9 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
         {noAuthor > 0 && ` ${plural(noAuthor, 'book')} ${noAuthor === 1 ? 'has' : 'have'} no author. The app will look for ${noAuthor === 1 ? 'it' : 'them'} after you add ${noAuthor === 1 ? 'it' : 'them'}, and you can check what it finds.`}
         {draft.unreadable > 0 && ` ${plural(draft.unreadable, 'row')} had no title and will be left out.`}
       </p>
+      {table && !table.hasHeader && <p class="hint">No column is called Title, so the app guessed. Check that the list below is right.</p>}
       {table && (
-        <div class="row">
+        <div class="row columns">
           <label class="field grow">
             Title is in
             <select value={table.titleColumn} onChange={(e) => choose(Number(e.currentTarget.value), table.authorColumn)}>
@@ -317,6 +318,9 @@ function Review({ draft, onDraft, onAdd, onClose, books }: Props & { draft: Impo
             </select>
           </label>
         </div>
+      )}
+      {table && table.authorColumn >= 0 && (
+        <button class="link" onClick={() => choose(table.authorColumn, table.titleColumn)}>Swap title and author</button>
       )}
       {draft.groups.map((g) => (
         <section class="group" key={g.name}>
@@ -461,9 +465,11 @@ function AddShelf({ books, onAdd, onClose }: Props) {
           <ul class="sample">{have.map((s) => <li key={s.id}><strong>{s.book!.title}</strong>{s.book!.author && ` by ${s.book!.author}`}</li>)}</ul>
         </section>
       )}
-      <button class="primary wide stick" disabled={!picked.length} onClick={async () => { stop.current.abort(); await onAdd(picked); onClose(); }}>
-        {picked.length ? `Add ${plural(picked.length, 'book')}` : waiting.length ? 'Looking up books' : 'Nothing to add'}
-      </button>
+      <div class="stick">
+        <button class="primary wide" disabled={!picked.length} onClick={async () => { stop.current.abort(); await onAdd(picked); onClose(); }}>
+          {picked.length ? `Add ${plural(picked.length, 'book')}` : waiting.length ? 'Looking up books' : 'Nothing to add'}
+        </button>
+      </div>
     </>
   );
 }

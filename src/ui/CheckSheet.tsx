@@ -49,7 +49,13 @@ export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: P
           <Progress {...progress} />
         </>
       )}
-      {error && <Verdict kind="unknown" title="That did not work" detail={error} />}
+      {error && (
+        <>
+          <Verdict kind="unknown" title="The photo could not be read" detail={error} />
+          <p class="hint">You can type the title instead.</p>
+          <SearchText text="" onSearch={onSearch} />
+        </>
+      )}
       {result?.kind === 'match' && (
         <>
           <Verdict
@@ -65,7 +71,7 @@ export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: P
       )}
       {result?.kind === 'maybe' && (
         <>
-          <Verdict kind="unknown" title="It might be one of these" detail="They are in your library, but the photo does not settle which one it is." />
+          <Verdict kind="unknown" title="Not sure about this one" detail="These books in your library look similar, but the cover does not fully match. Compare the titles." />
           <ul class="books">
             {result.books.map((b) => (
               <li key={b.id}>
@@ -77,6 +83,8 @@ export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: P
               </li>
             ))}
           </ul>
+          <p class="hint">None of these? Search for the words on the cover.</p>
+          <SearchText text={result.text} onSearch={onSearch} />
         </>
       )}
       {result?.kind === 'absent' && (
@@ -133,7 +141,7 @@ function SearchText({ text, onSearch }: { text: string; onSearch: (q: string) =>
       }}
     >
       <label class="field grow">
-        Words in the photo
+        {text ? 'Words in the photo' : 'Title or author'}
         <input value={value} onInput={(e) => setValue(e.currentTarget.value)} />
       </label>
       <button class="primary">Search</button>

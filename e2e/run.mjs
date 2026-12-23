@@ -207,12 +207,14 @@ await step('imports an Excel file with a heading, an owned column and a second s
 /** A small metadata.db with the tables of Calibre that the app reads. */
 const calibre = async (books) => {
   const db = new (await initSqlJs()).Database();
-  db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP);
-    CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+  db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP, series_index REAL DEFAULT 1);
+    CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+      CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
     CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);`);
   books.forEach(([title, author], i) => {
-    db.run('INSERT INTO books VALUES (?, ?, ?, ?, ?)', [i, title, '2001-01-01 00:00:00+00:00', `uuid-${i}`, '2020-01-01 00:00:00+00:00']);
+    db.run('INSERT INTO books (id, title, pubdate, uuid, timestamp) VALUES (?, ?, ?, ?, ?)', [i, title, '2001-01-01 00:00:00+00:00', `uuid-${i}`, '2020-01-01 00:00:00+00:00']);
     db.run('INSERT INTO authors VALUES (?, ?)', [i, author]);
     db.run('INSERT INTO books_authors_link VALUES (?, ?, ?)', [i, i, i]);
   });

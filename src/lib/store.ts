@@ -79,6 +79,10 @@ export function planAdd(existing: Book[], incoming: NewBook[]): AddResult {
       book = { ...book, addedAt: item.addedAt };
       kind ??= 'linked';
     }
+    if (item.also && !book.also) {
+      book = { ...book, also: item.also };
+      kind ??= 'linked';
+    }
     if (book.status === 'wanted' && item.status === 'owned') {
       book = {
         ...book,

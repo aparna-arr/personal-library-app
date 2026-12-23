@@ -3,8 +3,8 @@ import { describe, expect, it } from 'vitest';
 import initSqlJs from 'sql.js';
 import { booksFromCalibreDb } from '../src/lib/calibre';
 import { decodeText, draftFromFile, draftFromPaste, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
-import { bestPhotoMatches, photoScore, sameBook, SURE } from '../src/lib/match';
-import { chooseAuthor } from '../src/lib/authors';
+import { bestPhotoMatches, explainsCover, photoScore, sameBook, SURE, withoutTaglines } from '../src/lib/match';
+import { chooseAuthor, splitAtComma } from '../src/lib/authors';
 import { authorKey, sortBooks } from '../src/lib/sort';
 import { LibraryIndex } from '../src/lib/search';
 import { LibraryStore, planAdd } from '../src/lib/store';
@@ -157,7 +157,7 @@ Piranesi,Susanna Clarke,,,digital,to-read,2024/01/01,,,No`;
       { name: 'Shelf', rows: [['Title', 'Author'], ['Dune', 'Frank Herbert']], hiddenRows: [], hidden: false },
       { name: 'Wishlist', rows: [['Title', 'Author'], ['Emma', 'Jane Austen']], hiddenRows: [], hidden: false },
     ]);
-    expect(draft.groups.map((g) => [g.name, g.status, g.books[0]!.title])).toEqual([['Shelf', 'owned', 'Dune'], ['Wishlist', 'wanted', 'Emma']]);
+    expect(draft.groups.map((g) => [g.name, g.status, g.books[0]!.title])).toEqual([['Shelf', 'owned', 'Dune'], ['Wishlist', 'wanted', 'Emma'], ['Sheet that may not list books: Notes', 'skip', 'Read me']]);
   });
   it('keeps accents from older text files', () => {
     const bytes = Uint8Array.from([0x4d, 0x69, 0x73, 0xe9, 0x72, 0x61, 0x62, 0x6c, 0x65, 0x73]);
@@ -229,11 +229,13 @@ describe('Calibre', () => {
   });
   it('reads metadata.db', async () => {
     const db = new (await initSqlJs()).Database();
-    db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP);
+    db.run(`CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TIMESTAMP, uuid TEXT, timestamp TIMESTAMP, series_index REAL DEFAULT 1);
+      CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
       CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
       CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
       CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
-      INSERT INTO books VALUES (1, 'Good Omens', '1990-05-01 00:00:00+00:00', 'u2', '2020-01-02 10:11:12.123456+00:00'), (2, 'Loose', '0101-01-01 00:00:00+00:00', 'u9', NULL);
+      INSERT INTO books (id, title, pubdate, uuid, timestamp) VALUES (1, 'Good Omens', '1990-05-01 00:00:00+00:00', 'u2', '2020-01-02 10:11:12.123456+00:00'), (2, 'Loose', '0101-01-01 00:00:00+00:00', 'u9', NULL);
       INSERT INTO authors VALUES (1, 'Terry Pratchett'), (2, 'Gaiman| Neil');
       INSERT INTO books_authors_link VALUES (1, 1, 2), (2, 1, 1);
       INSERT INTO identifiers VALUES (1, 1, 'goodreads', '12067'), (2, 1, 'isbn', '9780060853983');`);
@@ -333,7 +335,7 @@ describe('messy lists', () => {
       sheet('Kinds', [['Name', 'Value'], ['Paperback', '1']]),
     ]);
     expect(owned(draft)).toEqual(rows);
-    expect(draft.groups.filter((g) => g.status === 'skip').map((g) => g.name)).toEqual(['All: Rows hidden in the file', 'Hidden sheet: Old']);
+    expect(draft.groups.filter((g) => g.status === 'skip').map((g) => g.name)).toEqual(['All: Rows hidden in the file', 'Hidden sheet: Old', 'Sheet that may not list books: Kinds']);
   });
   it.each([
     ['one column', 'Title\nEat, Pray, Love\nDune\nThe Lion, the Witch and the Wardrobe', [['Eat, Pray, Love', ''], ['Dune', ''], ['The Lion, the Witch and the Wardrobe', '']]],
@@ -348,6 +350,70 @@ describe('messy lists', () => {
     expect(owned(await draftFromFile(new File([text], 'books.csv')))).toEqual(expected);
     expect(owned(await draftFromFile(new File([text], 'books.txt')))).toEqual(expected);
     expect(owned(draftFromPaste(text))).toEqual(expected);
+  });
+});
+
+describe('found by the audit', () => {
+  const owned = (d: ReturnType<typeof draftFromTable>) => d.groups.filter((g) => g.status === 'owned').flatMap((g) => g.books.map((b) => [b.title, b.author]));
+  const mine = [
+    book('Dune', 'Frank Herbert'), book('Nineteen Eighty-Four', 'George Orwell'), book('Slaughterhouse-Five', 'Kurt Vonnegut'), book('Catch-22', 'Joseph Heller'),
+    book('Twelve Angry Men', 'Reginald Rose'), book('It', 'Stephen King'), book('Harry Potter and the Goblet of Fire', 'J.K. Rowling'), book('Good Omens', 'Terry Pratchett', { also: 'Neil Gaiman' }),
+  ];
+  const index = new LibraryIndex(mine);
+  it.each([
+    ['jk rowling', 'Harry Potter and the Goblet of Fire'], ['Dune by Frank Herbert', 'Dune'], ['the dune', 'Dune'], ['1984', 'Nineteen Eighty-Four'],
+    ['slaughterhouse 5', 'Slaughterhouse-Five'], ['slaughter house five', 'Slaughterhouse-Five'], ['catch22', 'Catch-22'], ['12 angry men', 'Twelve Angry Men'], ['good omens gaiman', 'Good Omens'],
+  ])('finds "%s"', (query, title) => expect(index.search(query)[0]?.title).toBe(title));
+  it('shows close books without claiming a match', () => {
+    expect(index.search('steven king')).toEqual([]);
+    expect(index.near('steven king').map((b) => b.title)).toEqual(['It']);
+    expect(index.search('children of dune')).toEqual([]);
+  });
+
+  const cover = (...lines: [string, number][]) => lines.map(([text, size]) => ({ text, size }));
+  it('does not take the author\'s other books on a cover for the title', () => {
+    const lines = withoutTaglines(cover(['CARRIE', 90], ['STEPHEN KING', 50], ['AUTHOR OF THE STAND', 20]));
+    expect(lines.map((l) => l.text)).toEqual(['CARRIE', 'STEPHEN KING']);
+    expect(explainsCover(cover(['FOUNDATION', 90], ['AND EMPIRE', 90], ['ISAAC ASIMOV', 50]), book('Foundation', 'Isaac Asimov'))).toBe(false);
+    expect(explainsCover(cover(['FOUNDATION', 90], ['ISAAC ASIMOV', 50]), book('Foundation', 'Isaac Asimov'))).toBe(true);
+    expect(explainsCover(cover(['1984', 90], ['GEORGE ORWELL', 80]), mine[1]!)).toBe(true);
+  });
+  it.each([
+    ['Lion, the Witch and the Wardrobe, The', 'The Lion, the Witch and the Wardrobe', true], ['Frankenstein', 'Frankenstein; or, The Modern Prometheus', true],
+    ['Saga, Volume 1', 'Saga, Vol. 1', true], ['Saga, Vol. 1', 'Saga, Vol. 2', false], ['Dune (40th Anniversary Edition)', 'Dune', true],
+  ])('compares %s and %s', (a, b, same) => expect(sameBook({ title: a, author: 'A Writer' }, { title: b, author: 'A Writer' })).toBe(same));
+
+  it('keeps wanted and sold books out of the owned ones', () => {
+    const draft = draftFromTable([['Title', 'Author', 'Status'], ['Dune', 'F H', 'Owned'], ['Babel', 'R K', 'Wishlist'], ['Emma', 'J A', 'Lent to Sam'], ['It', 'S K', 'Sold']]);
+    expect(draft.groups.map((g) => [g.status, g.books.map((b) => b.title)])).toEqual([['owned', ['Dune', 'Emma']], ['wanted', ['Babel']], ['skip', ['It']]]);
+  });
+  it('believes "No" in StoryGraph once some books say "Yes"', () => {
+    const csv = (a: string) => `Title,Authors,Read Status,Owned?\nEmma,Jane Austen,read,${a}\nPiranesi,Susanna Clarke,read,No`;
+    expect(owned(draftFromTable(parseCsv(csv('Yes'))))).toHaveLength(1);
+    expect(owned(draftFromTable(parseCsv(csv('No'))))).toHaveLength(2);
+  });
+  it.each([
+    ['tables side by side', [['Fiction', '', 'Facts', ''], ['Title', 'Author', 'Title', 'Author'], ['Dune', 'Frank Herbert', 'Cosmos', 'Carl Sagan']], [['Dune', 'Frank Herbert'], ['Cosmos', 'Carl Sagan']]],
+    ['a column for each author', [['Stephen King', 'Jane Austen'], ['It', 'Emma'], ['Carrie', 'Persuasion']], [['It', 'Stephen King'], ['Carrie', 'Stephen King'], ['Emma', 'Jane Austen'], ['Persuasion', 'Jane Austen']]],
+    ['volumes', [['Series', 'Vol', 'Title', 'Author'], ['Saga', '1', 'Saga', 'Brian K. Vaughan'], ['Saga', '2', '', 'Brian K. Vaughan']], [['Saga (Saga, #1)', 'Brian K. Vaughan'], ['Saga (Saga, #2)', 'Brian K. Vaughan']]],
+    ['the author first', [['Frank Herbert', 'Dune'], ['Lynne Truss', 'Eats, Shoots & Leaves'], ['Stephen King', 'It']], [['Dune', 'Frank Herbert'], ['Eats, Shoots & Leaves', 'Lynne Truss'], ['It', 'Stephen King']]],
+    ['title and author under "Book"', [['Book'], ['Dune by Frank Herbert'], ['It by Stephen King']], [['Dune', 'Frank Herbert'], ['It', 'Stephen King']]],
+    ['only ISBNs', [['ISBN'], ['9780441013593']], [['ISBN 9780441013593', '']]],
+  ])('reads a table with %s', (_, table, expected) => expect(owned(draftFromTable(table))).toEqual(expected));
+  it('reads the ways people write lists', () => {
+    const text = 'My books:\n1. Dune - Frank Herbert\n• Pride and Prejudice (Jane Austen)\nStand by Me\nSide by Side - John Smith\nTolkien, J.R.R. - The Silmarillion\n"The Road" by Cormac McCarthy (2006)';
+    expect(owned(draftFromText(text))).toEqual([['Dune', 'Frank Herbert'], ['Pride and Prejudice', 'Jane Austen'], ['Stand by Me', ''], ['Side by Side', 'John Smith'], ['The Silmarillion', 'J.R.R. Tolkien'], ['The Road', 'Cormac McCarthy']]);
+    expect(owned(draftFromText('Agatha Christie\n- Curtain\n- Nemesis\n\nJane Austen\n- Emma'))).toEqual([['Curtain', 'Agatha Christie'], ['Nemesis', 'Agatha Christie'], ['Emma', 'Jane Austen']]);
+    expect(splitAtComma('Beloved, Toni Morrison')).toEqual({ title: 'Beloved', author: 'Toni Morrison' });
+    expect(splitAtComma('Eat, Pray, Love')).toBeUndefined();
+  });
+  it('reads Russian Windows files', () => {
+    const bytes = Uint8Array.from([0xc2, 0xee, 0xe9, 0xed, 0xe0, 0x20, 0xec, 0xe8, 0xf0, 0xee, 0xe2, 0x20, 0xe4, 0xee, 0xec, 0xe0]);
+    expect(decodeText(bytes.buffer)).toBe('Война миров дома');
+  });
+  it('restores titles that look like formulas', () => {
+    const b = book('-Minus', '@evil');
+    expect(draftFromTable(parseCsv(toCsv([b]))).groups[0]!.books[0]).toMatchObject({ title: '-Minus', author: '@evil' });
   });
 });
 

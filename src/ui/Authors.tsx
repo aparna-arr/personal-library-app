@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { chooseAuthor } from '../lib/authors';
+import { chooseAuthor, isOnlyIsbn, splitAtComma } from '../lib/authors';
 import { lookupIsbn, searchTitle } from '../lib/openlibrary';
 import type { LibraryStore } from '../lib/store';
-import type { Book, BookInfo } from '../lib/types';
+import { sameBook } from '../lib/match';
+import type { AuthorLookup, Book, BookInfo } from '../lib/types';
 import { plural, Sheet } from './parts';
 
 const RETRY = 60_000;
-const needsLookup = (b: Book) => !b.author && !b.authorLookup;
+const needsLookup = (b: Book) => (!b.author || isOnlyIsbn(b)) && !b.authorLookup;
 const needsChoice = (b: Book) => !b.author && (b.authorLookup?.state === 'unsure' || b.authorLookup?.state === 'unknown');
 const needsCheck = (b: Book) => !!b.author && b.authorLookup?.state === 'found';
 
@@ -16,6 +17,24 @@ const withAuthor = (book: Book, info: BookInfo): Book => ({
   ...(!book.year && info.year && { year: info.year }),
   ...(!book.coverId && info.coverId && { coverId: info.coverId }),
 });
+
+/** Finds what is missing for one book. */
+async function complete(book: Book, signal: AbortSignal): Promise<{ lookup: AuthorLookup; info?: BookInfo; title?: string }> {
+  if (book.isbn) {
+    const info = await lookupIsbn(book.isbn, signal);
+    if (info && (info.author || isOnlyIsbn(book))) {
+      return { lookup: { state: info.author ? 'found' : 'unknown', options: [info] }, info, ...(isOnlyIsbn(book) && { title: info.title }) };
+    }
+    if (isOnlyIsbn(book)) return { lookup: { state: 'unknown', options: [] } };
+  }
+  const lookup = chooseAuthor(book.title, await searchTitle(book.title, signal));
+  if (lookup.state === 'found') return { lookup, info: lookup.options[0]! };
+  const parts = lookup.state === 'unknown' ? splitAtComma(book.title) : undefined;
+  const info = parts && (await searchTitle(parts.title, signal)).find((b) => b.author && sameBook(parts, b));
+  if (!parts || !info) return { lookup };
+  const { editions: _, ...plain } = info;
+  return { lookup: { state: 'found', options: [plain] }, info: plain, title: parts.title };
+}
 
 /** Finds missing authors one by one while the app is open, and goes on where it stopped next time. */
 export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, reload: () => Promise<void>, paused: boolean) {
@@ -27,14 +46,13 @@ export function useAuthorLookup(store: LibraryStore, books: Book[] | undefined, 
     const stop = new AbortController();
     void (async () => {
       try {
-        const byIsbn = next.isbn ? await lookupIsbn(next.isbn, stop.signal) : undefined;
-        const result = byIsbn?.author ? { state: 'found' as const, options: [byIsbn] } : chooseAuthor(next.title, await searchTitle(next.title, stop.signal));
+        const { lookup, info, title } = await complete(next, stop.signal);
         // The book may have been edited or removed in the meantime.
         const now = await store.get(next.id);
         if (stop.signal.aborted) return;
         if (now && needsLookup(now) && now.title === next.title) {
-          const book = { ...now, authorLookup: result };
-          await store.put([result.state === 'found' ? withAuthor(book, result.options[0]!) : book]);
+          const book: Book = { ...now, authorLookup: lookup, ...(title && { title }) };
+          await store.put([info && !now.author && info.author ? withAuthor(book, info) : book]);
         }
         await reload();
       } catch {

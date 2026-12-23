@@ -32,7 +32,7 @@ export function Cover({ book, large }: { book: BookInfo; large?: boolean }) {
   for (const c of book.title) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
   return (
     <span class={`cover${large ? ' large' : ''}`} style={{ background: CLOTH[hash % CLOTH.length] }} aria-hidden="true">
-      <span>{book.title.replace(/^(the|an?)\s+/i, '').slice(0, 1).toUpperCase()}</span>
+      <span>{[...book.title.replace(/^(the|an?)\s+/i, '')][0]?.toUpperCase()}</span>
       {book.coverId && !failed && (
         <img src={coverUrl(book.coverId, large ? 'M' : 'S')} alt="" loading="lazy" onError={() => setFailed(true)} />
       )}

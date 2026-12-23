@@ -3,7 +3,7 @@ import { readWorkbook, type SheetRows } from './spreadsheet';
 import { readXls, XlsError } from './xls';
 import { booksFromCalibreCatalog, booksFromCalibreDb, isCalibreCatalog } from './calibre';
 import Papa from 'papaparse';
-import { toIsbn13, toTimestamp, words } from './text';
+import { toIsbn13, toTimestamp, words, looksLikeName } from './text';
 import type { NewBook, Status } from './types';
 
 export type Source = 'goodreads' | 'storygraph' | 'library' | 'calibre' | 'table' | 'text';
@@ -26,10 +26,14 @@ export interface ImportDraft {
 }
 
 const NAMES = {
-  title: ['title', 'book title', 'book', 'name', 'book name', 'titles'],
-  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'creator', 'creators', 'author s name'],
+  title: ['title', 'book title', 'book', 'name', 'book name', 'titles', 'books', '书名', '書名', 'タイトル', 'название', 'название книги', 'книга'],
+  author: ['author', 'authors', 'author name', 'author s', 'writer', 'by', 'primary author', 'creator', 'creators', 'author s name', '作者', '著者', 'автор', 'авторы'],
   isbn: ['isbn13', 'isbn 13', 'isbn', 'isbn uid', 'isbn10', 'isbn 10', 'ean', 'ean isbn13'],
   year: ['original publication year', 'year published', 'year', 'publication year', 'published', 'first published'],
+  also: ['additional authors', 'co authors', 'coauthors', 'other authors'],
+  series: ['series', 'series name', 'series title'],
+  volume: ['vol', 'volume', 'vol no', 'volume number', 'series index', 'series number', 'number in series', 'book number', 'issue', 'issue number'],
+  status: ['status', 'state', 'shelf', 'list', 'own status'],
   added: ['date added', 'added', 'added on', 'date acquired', 'date bought', 'purchase date'],
   firstName: ['author first name', 'author first', 'first name', 'author given name'],
   lastName: ['author last name', 'author last', 'last name', 'surname', 'author surname'],
@@ -70,6 +74,8 @@ const toYear = (s: string) => {
 /** "Le Guin, Ursula K." becomes "Ursula K. Le Guin". Lists of names are left alone. */
 export function tidyAuthor(author: string): string {
   const s = author.replace(/\s+/g, ' ').trim();
+  // Several people in one cell: "Pratchett, Terry; Gaiman, Neil".
+  if (/;|\s[&/|]\s/.test(s)) return s.split(/;|\s[&/|]\s/).map((p) => tidyAuthor(p)).filter(Boolean).join(', ');
   const parts = s.split(',').map((p) => p.trim()).filter(Boolean);
   if (parts.length !== 2) return s;
   const [last, given] = parts as [string, string];
@@ -79,10 +85,11 @@ export function tidyAuthor(author: string): string {
   return twoAuthors ? s : `${given} ${last}`;
 }
 
-function readRows(rows: Table, columns: { title: number[]; author: number[]; isbn: number[]; year: number[]; added: number[] }, plain = false) {
+function readRows(rows: Table, columns: { title: number[]; author: number[]; isbn: number[]; year: number[]; added: number[]; also?: number[] }, plain = false) {
   return rows.map((row) => {
     const author = first(row, columns.author);
     const isbn = columns.isbn.map((c) => toIsbn13(row[c])).find(Boolean);
+    const also = first(row, columns.also ?? []).replace(/\s+/g, ' ');
     const addedAt = toTimestamp(first(row, columns.added));
     return {
       row,
@@ -92,6 +99,7 @@ function readRows(rows: Table, columns: { title: number[]; author: number[]; isb
         ...(isbn && { isbn }),
         ...(toYear(first(row, columns.year)) !== undefined && { year: toYear(first(row, columns.year)) }),
         ...(addedAt && { addedAt }),
+        ...(also && { also }),
       },
     };
   });
@@ -149,7 +157,7 @@ function headerRow(rows: Table): number {
   const top = rows.slice(0, 15);
   const named = top.findIndex((row) => findNamed(row, 'title').length && hasMore(row));
   if (named >= 0) return named;
-  const titleOnly = top.findIndex((row) => findColumns(row, ['title', 'book title', 'titles']).length);
+  const titleOnly = top.findIndex((row) => findColumns(row, ['title', 'book title', 'titles']).length || (filledCells(row) === 1 && findColumns(row, NAMES.isbn).length));
   if (titleOnly >= 0) return titleOnly;
   return findNamed(top[0] ?? [], 'title').length || findNamed(top[0] ?? [], 'author').length ? 0 : -1;
 }
@@ -168,21 +176,25 @@ function listsBooks(rows: Table): 0 | 1 | 2 {
 /** Reads a spreadsheet file. Only sheets that list books are used, and a book on two sheets counts once. */
 export function draftFromSheets(sheets: SheetRows[]): ImportDraft {
   const filled = sheets.filter((s) => s.rows.length);
-  // A sheet of names and numbers next to a real book list is not a book list.
   const best = Math.max(0, ...filled.map((s) => listsBooks(s.rows)));
-  const lists = best ? filled.filter((s) => listsBooks(s.rows) === best) : filled.filter((s) => !s.hidden).slice(0, 1);
-  if (lists.length < 2) return draftFromTable(lists[0]?.rows ?? [], undefined, lists[0]?.hiddenRows);
+  /** Sheets that surely list books. Any others are shown too, but left out until the person says otherwise. */
+  const isList = (s: SheetRows) =>
+    listsBooks(s.rows) === 2 || isTable(s.rows) || (headerRow(s.rows) < 0 ? !best || guessColumns(s.rows).named : best === 1 && listsBooks(s.rows) === 1);
+  const lists = filled.filter((s) => !s.hidden && isList(s));
+  if (filled.length < 2) return draftFromTable(filled[0]?.rows ?? [], undefined, filled[0]?.hiddenRows);
 
   const seen = new DuplicateFinder();
-  const drafts = [...lists.filter((s) => !s.hidden), ...lists.filter((s) => s.hidden)].map((s) => ({ ...s, draft: draftFromTable(s.rows, undefined, s.hiddenRows) }));
+  const others = filled.filter((s) => !lists.includes(s) && (!s.hidden || isList(s)));
+  const drafts = [...lists, ...others].map((s) => ({ ...s, draft: draftFromTable(s.rows, undefined, s.hiddenRows) }));
+  if (drafts.length === 1) return drafts[0]!.draft;
   return {
     source: 'table',
     unreadable: drafts.reduce((n, s) => n + s.draft.unreadable, 0),
     groups: nonEmpty(
       drafts.flatMap(({ name, hidden, draft }) => {
         const groups = draft.groups.map((g): ShelfGroup => ({
-          name: `${hidden ? 'Hidden sheet: ' : ''}${name}${g.name === 'All books' ? '' : `: ${g.name}`}`,
-          status: hidden ? 'skip' : /wish|want|to.?(read|buy)|tbr/i.test(name) && g.name === 'All books' ? 'wanted' : g.status,
+          name: `${hidden ? 'Hidden sheet: ' : lists.some((s) => s.name === name) ? '' : 'Sheet that may not list books: '}${name}${g.name === 'All books' ? '' : `: ${g.name}`}`,
+          status: hidden || !lists.some((s) => s.name === name) ? 'skip' : /wish|want|to.?(read|buy)|tbr/i.test(name) && g.name === 'All books' ? 'wanted' : g.status,
           books: g.books.filter((b) => !seen.find(b)),
         }));
         for (const g of groups) if (g.status !== 'skip') g.books.forEach((b) => seen.add(b));
@@ -202,6 +214,7 @@ function calibreDraft(all: ShelfGroup['books']): ImportDraft {
 
 /** Reads a table from any source. `choice` overrides the guessed columns. */
 export function draftFromTable(rows: Table, choice?: { titleColumn: number; authorColumn: number }, hiddenRows: Table = []): ImportDraft {
+  rows = inOneTable(rows);
   const headerAt = headerRow(rows);
   rows = rows.slice(Math.max(headerAt, 0));
   const header = rows[0] ?? [];
@@ -213,6 +226,7 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
     isbn: findColumns(header, NAMES.isbn),
     year: findColumns(header, NAMES.year),
     added: findColumns(header, NAMES.added),
+    also: findColumns(header, NAMES.also),
   };
   const at = (name: string) => keys.indexOf(name);
 
@@ -224,13 +238,16 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
     }));
   }
   if (has('title') && has('read status')) {
-    return shelved('storygraph', rows, columns, true, (row) => ({
-      shelf: row[at('read status')]?.trim() || 'read',
-      owned: /^(yes|true|1)$/i.test(row[at('owned')]?.trim() ?? ''),
-    }));
+    const owns = (row: string[]) => /^(yes|true|1)$/i.test(row[at('owned')]?.trim() ?? '');
+    const draft = shelved('storygraph', rows, columns, true, (row) => ({ shelf: row[at('read status')]?.trim() || 'read', owned: owns(row) }));
+    // "No" is what StoryGraph writes for everyone who never used this mark, so it only counts when some books say "Yes".
+    if (!rows.slice(1).some(owns)) return draft;
+    return { ...draft, groups: draft.groups.map((g) => (g.status === 'owned' && g.name !== 'Marked as owned' ? { ...g, name: `${g.name}, not marked as owned`, status: 'skip' as const } : g)) };
   }
   if (has('title') && has('author') && has('library status')) {
-    const { good, unreadable } = split(readRows(rows.slice(1), columns, true));
+    // A backup guards cells that Excel would take for a formula.
+    const plain = rows.slice(1).map((r) => r.map((c) => c.replace(/^'(?=[=+\-@])/, '')));
+    const { good, unreadable } = split(readRows(plain, columns, true));
     const isWanted = (r: { row: string[] }) => /want/i.test(r.row[at('library status')] ?? '');
     return {
       source: 'library',
@@ -245,17 +262,33 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   const hasHeader = headerAt >= 0;
   const width = Math.max(...rows.map((r) => r.length), 1);
   const body = hasHeader ? rows.slice(1) : rows;
-  // One column can hold both, as in "Title / Author".
-  const combined = !choice && columns.title.length === 1 && columns.author[0] === columns.title[0];
-  const guess = columnsWithNames(body, width);
-  const titleColumn = choice?.titleColumn ?? columns.title[0] ?? guess.find((c) => c !== columns.author[0]) ?? 0;
+  const guess = guessColumns(body);
+  if (hasHeader && !columns.title.length && !columns.isbn.length && filledCells(header) === 1) {
+    throw new ImportError('This file lists authors but no titles. To add books by an author, use “Search for a book” and type the name.');
+  }
+  const titleColumn = choice?.titleColumn ?? columns.title[0] ?? (columns.author.length ? guess.others.find((c) => c !== columns.author[0]) : guess.title) ?? (columns.author[0] === 0 ? 1 : 0);
+  // One column can hold both, as in "Title / Author", or "Dune by Frank Herbert" under "Book".
+  const only = body.map((r) => bookFromLine(r[titleColumn] ?? '')).filter(Boolean);
+  const combined =
+    !choice &&
+    (columns.title.length ? columns.author[0] === columns.title[0] || !columns.author.length : !columns.author.length && width === 1) &&
+    (columns.author[0] === titleColumn || (only.length > 0 && only.filter((b) => b!.author).length >= only.length / 2));
   const authorColumn = combined
     ? -1
-    : (choice?.authorColumn ?? columns.author[0] ?? findColumns(header, NAMES.lastName)[0] ?? (hasHeader ? undefined : guess.find((c) => c !== titleColumn)) ?? -1);
+    : (choice?.authorColumn ?? columns.author[0] ?? findColumns(header, NAMES.lastName)[0] ?? (hasHeader ? undefined : guess.author) ?? -1);
   const used = { ...columns, title: [titleColumn], author: authorColumn >= 0 ? [authorColumn] : [] };
+  const [seriesColumn] = findColumns(header, NAMES.series);
+  const [volumeColumn] = findColumns(header, NAMES.volume);
   const readAll = (list: Table) => {
     const read = readRows(list, used);
-    if (combined) for (const r of read) Object.assign(r.book, bookFromLine(r.book.title, true));
+    for (const r of read) {
+      if (combined) Object.assign(r.book, bookFromLine(r.book.title, { commas: true }));
+      if (r.book.isbn && (!r.book.title || toIsbn13(r.book.title) === r.book.isbn)) r.book.title = `ISBN ${r.book.isbn}`;
+    }
+    if (volumeColumn !== undefined) {
+      const named = nameVolumes(read.map((r) => ({ title: r.book.title, series: r.row[seriesColumn ?? -1]?.trim() ?? '', volume: r.row[volumeColumn]?.trim() ?? '' })));
+      read.forEach((r, i) => (r.book.title = named[i]!));
+    }
     return read;
   };
   const { good, notBooks, unreadable } = sortOut(readAll(body), hasHeader ? header : [], titleColumn, authorColumn);
@@ -269,24 +302,28 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   // A column that says which books are owned must not be ignored: "no" is not a book on the shelf.
   const [ownedColumn] = findColumns(header, NAMES.owned);
   const isOwned = (r: ReadRow) => ownedColumn === undefined || /^(y|yes|true|x|✓|✔|owned|[1-9]\d*)$/i.test(r.row[ownedColumn]?.trim() ?? '');
-  const owned = good.filter(isOwned);
-  const others = good.filter((r) => !isOwned(r));
+  // So must one that says what became of a book.
+  const [statusColumn] = findColumns(header, NAMES.status);
+  const state = (r: ReadRow) => (statusColumn === undefined ? '' : (r.row[statusColumn] ?? ''));
+  const isGone = (r: ReadRow) => /\b(sold|gave|given|donated|discarded|lost|returned|borrowed)\b/i.test(state(r));
+  const isWanted = (r: ReadRow) => !isGone(r) && /\b(wish\w*|want\w*|to.?(read|buy|get)|tbr|not owned|do not own|don'?t own|need)\b/i.test(state(r));
+  const kept = good.filter((r) => !isGone(r) && !isWanted(r));
   const books = (list: ReadRow[]) => list.map((r) => r.book);
-  // Left out unless the person says otherwise, but always shown.
-  const doubtful: ShelfGroup[] = [
-    { name: 'Rows that may not be books', status: 'skip', books: books(notBooks) },
-    { name: 'Rows hidden in the file', status: 'skip', books: books(hidden) },
-  ];
+  const others = books(kept.filter((r) => !isOwned(r)));
+  const wanted = books(good.filter(isWanted));
+  const gone = books(good.filter(isGone));
   return {
     source: 'table',
     unreadable,
-    groups: others.length
-      ? nonEmpty([
-          { name: 'Marked as owned', status: 'owned', books: books(owned) },
-          { name: 'Not marked as owned', status: 'wanted', books: books(others) },
-          ...doubtful,
-        ])
-      : nonEmpty([{ name: 'All books', status: 'owned', books: books(good) }, ...doubtful]),
+    groups: nonEmpty([
+      { name: others.length || wanted.length || gone.length ? 'Owned' : 'All books', status: 'owned', books: books(kept.filter(isOwned)) },
+      { name: 'Not marked as owned', status: 'wanted', books: others },
+      { name: 'Marked as wanted', status: 'wanted', books: wanted },
+      { name: 'Marked as sold or gone', status: 'skip', books: gone },
+      // Left out unless the person says otherwise, but always shown.
+      { name: 'Rows that may not be books', status: 'skip', books: books(notBooks) },
+      { name: 'Rows hidden in the file', status: 'skip', books: books(hidden) },
+    ]),
     table: {
       rows,
       hiddenRows,
@@ -308,11 +345,56 @@ function split(read: ReadRow[]) {
   return { good, unreadable: read.filter((r) => !r.book.title && filledCells(r.row) > 1).length };
 }
 
-/** Columns that hold words, not numbers, and that differ from row to row. */
-function columnsWithNames(rows: Table, width: number): number[] {
-  return Array.from({ length: width }, (_, i) => i).filter((i) => {
+/** Finds the title and author columns by what is in them, for a table without column names. */
+function guessColumns(rows: Table): { title: number | undefined; author: number | undefined; others: number[]; named: boolean } {
+  const width = Math.max(0, ...rows.map((r) => r.length));
+  const columns = Array.from({ length: width }, (_, i) => {
     const cells = rows.map((r) => r[i]?.trim() ?? '').filter(Boolean);
-    return cells.length >= rows.length / 2 && cells.filter((c) => /\p{L}/u.test(c)).length >= cells.length * 0.6 && new Set(cells).size >= cells.length / 2;
+    return {
+      i,
+      isText: cells.length >= rows.length / 2 && cells.filter((c) => /\p{L}/u.test(c)).length >= cells.length * 0.6,
+      varied: new Set(cells).size >= cells.length / 2,
+      people: cells.filter((c) => looksLikeName(tidyAuthor(c)) && !/\sby\s/.test(c)).length / (cells.length || 1),
+    };
+  }).filter((c) => c.isText);
+  const people = columns.length > 1 ? [...columns].sort((a, b) => b.people - a.people)[0]! : undefined;
+  const named = !!people && people.people >= 0.5;
+  const others = columns.filter((c) => c.varied && !(named && c === people)).map((c) => c.i);
+  const title = others[0];
+  return { title, author: named ? people.i : columns.find((c) => c.i !== title)?.i, others, named };
+}
+
+/** Turns tables that sit side by side, or that have one column for each author, into a single table. */
+function inOneTable(rows: Table): Table {
+  const at = headerRow(rows);
+  if (at >= 0) {
+    const keys = rows[at]!.map(key);
+    const start = Math.min(...[findColumns(rows[at]!, NAMES.title)[0], findColumns(rows[at]!, NAMES.author)[0]].map((c) => c ?? Infinity));
+    const starts = keys.flatMap((k, i) => (k && k === keys[start] ? [i] : []));
+    if (starts.length < 2) return rows;
+    const parts = starts.map((from, i) => rows.slice(at).map((r) => r.slice(from, starts[i + 1])));
+    if (!parts.every((p) => findColumns(p[0]!, NAMES.title).length)) return rows;
+    return [parts[0]![0]!, ...parts.flatMap((p) => p.slice(1)).filter((r) => r.some((c) => c.trim()))];
+  }
+  const [top = [], ...rest] = rows;
+  const cells = rest.flat().filter((c) => c.trim());
+  const isAuthors = top.length >= 2 && rest.length > 0 && top.every(looksLikeName) && cells.filter(looksLikeName).length < cells.length * 0.4;
+  return isAuthors ? [['Title', 'Author'], ...top.flatMap((author, i) => rest.flatMap((r) => (r[i]?.trim() ? [[r[i]!, author]] : [])))] : rows;
+}
+
+/** Adds the volume to titles that would otherwise look the same, such as every volume of "Saga". */
+export function nameVolumes(list: { title: string; series: string; volume: string }[]): string[] {
+  const count = new Map<string, Set<string>>();
+  for (const { title, series, volume } of list) {
+    const k = key(title || series);
+    count.set(k, (count.get(k) ?? new Set()).add(volume));
+  }
+  return list.map(({ title, series, volume }) => {
+    const name = title || series;
+    const number = volume.match(/\d+(\.\d+)?/)?.[0];
+    if (!name || !number || /#\s*\d/.test(name)) return title;
+    const alike = count.get(key(name))!.size > 1 || !title || key(title) === key(series);
+    return alike ? `${name} (${series || name}, #${Number(number)})` : title;
   });
 }
 
@@ -343,10 +425,13 @@ function sortOut(read: ReadRow[], header: string[], titleColumn: number, authorC
   if (!used) unused++;
   const { good, unreadable } = split(rows);
   const isTotal = (r: ReadRow) =>
-    /^((grand |sub ?)?totals?|count|(number|count) of books)\b[^a-z]*(books?|titles?)?[^a-z]*$/i.test(r.book.title) && !/\p{L}/u.test(r.book.author);
+    (/^(grand |sub ?)?totals?$/i.test(r.book.author) && !/\p{L}/u.test(r.book.title)) ||
+    (    /^((grand |sub ?)?totals?|count|(number|count) of books)\b[^a-z]*(books?|titles?)?[^a-z]*$/i.test(r.book.title) && !/\p{L}/u.test(r.book.author));
   // Where nearly every row has an author, a line with only a title is a heading such as "FICTION".
   const alone = good.filter((r) => !r.book.author && filledCells(r.row) === 1);
-  const headings = new Set(authorColumn >= 0 && alone.length <= good.length * 0.3 ? alone : []);
+  const loud = (r: ReadRow) => /\p{Lu}{4}/u.test(r.book.title) && r.book.title === r.book.title.toUpperCase();
+  const shouted = good.filter(loud).length < good.length * 0.5 ? alone.filter(loud) : [];
+  const headings = new Set(authorColumn < 0 ? [] : shouted.length ? shouted : alone.length <= good.length * 0.3 ? alone : []);
   const isBook = (r: ReadRow) => !isTotal(r) && !headings.has(r);
   return { good: good.filter(isBook), notBooks: good.filter((r) => !isBook(r)), unreadable: unreadable + unused };
 }
@@ -378,28 +463,70 @@ function shelved(
   return { source, unreadable, groups: nonEmpty([owned, ...shelves.values()]) };
 }
 
-/** Reads "Title by Author", "Title - Author", an ISBN or just a title. */
-function bookFromLine(raw: string, commas = false): ShelfGroup['books'][number] | undefined {
+const BULLET = /^\s*(?:[-*•·–]|\[[ x]?\]|\d{1,4}[.)])\s+/i;
+/** "Stand by Me" and "Side by Side" name no author. */
+const NOT_BY = /^(me|you|him|her|us|them|side|day|night|name|numbers?|design|heart|step|one|two)$/i;
+
+/** Reads "Title by Author", "Title - Author", "Title (Author)", an ISBN or just a title. */
+function bookFromLine(raw: string, how: { commas?: boolean; authorFirst?: boolean } = {}): ShelfGroup['books'][number] | undefined {
   const line = raw
-    .replace(/^\s*(?:[-*•·–]|\[[ x]?\]|\d{1,4}[.)])\s+/i, '')
-    .replace(/\s+$/, '')
+    .replace(BULLET, '')
+    .replace(/\s*\((1[4-9]|20)\d\d\)\s*$/, '')
     .trim();
   if (!line) return undefined;
   const isbn = /^[\d\sXx-]{10,17}$/.test(line) ? toIsbn13(line) : undefined;
   if (isbn) return { title: `ISBN ${isbn}`, author: '', isbn };
-  const parts =
-    line.match(/^(.+?)\t+(.+)$/) ?? line.match(/^(.+)\s+by\s+(\p{Lu}.*)$/u) ?? line.match(/^(.+)\s+[-–—|/]\s+(.+)$/) ??
-    // Only where a column is known to hold both, because many titles have commas.
-    (commas ? line.match(/^(.+),\s+((?:\p{Lu}[\p{L}.'’-]*\s*){2,4})$/u) : null);
   const unquote = (s: string) => s.trim().replace(/^["“”'*_]+|["“”*_,]+$/g, '').trim();
-  const title = unquote(parts ? parts[1]! : line);
-  return title ? { title, author: parts ? tidyAuthor(unquote(parts[2]!)) : '' } : undefined;
+  const make = (title: string, author: string) => ({ title: unquote(title), author: tidyAuthor(unquote(author)) });
+
+  const tab = line.match(/^(.+?)\t+(.+)$/);
+  if (tab) return make(tab[1]!, tab[2]!);
+  const dash = line.match(/^(.+)\s+[-–—|/]\s+(.+)$/);
+  const by = line.match(/^(.+)\s+by\s+(\p{Lu}.*)$/u);
+  // "Tolkien, J.R.R. - The Silmarillion"
+  if (dash && (how.authorFirst || /^\p{Lu}[\p{L}'’ -]+, (\p{Lu}\.\s?)+$/u.test(dash[1]!))) return make(dash[2]!, dash[1]!);
+  if (dash && looksLikeName(unquote(dash[2]!))) return make(dash[1]!, dash[2]!);
+  if (by && !NOT_BY.test(unquote(by[2]!)) && !/\s[-–—|/]\s/.test(by[2]!)) return make(by[1]!, by[2]!);
+  if (dash) return make(dash[1]!, dash[2]!);
+  const inBrackets = line.match(/^(.+?)\s*\(([^()]+)\)$/);
+  if (inBrackets && looksLikeName(inBrackets[2]!)) return make(inBrackets[1]!, inBrackets[2]!);
+  const comma = how.commas ? line.match(/^(.+),\s+([^,]+)$/) : null;
+  if (comma && looksLikeName(unquote(comma[2]!))) return make(comma[1]!, comma[2]!);
+  const title = unquote(line);
+  return title ? { title, author: '' } : undefined;
 }
 
-/** One book per line. */
+/** One book per line, possibly under headings. */
 export function draftFromText(text: string): ImportDraft {
-  const books = text.split(/\r?\n/).flatMap((line) => bookFromLine(line) ?? []);
-  return { source: 'text', unreadable: 0, groups: nonEmpty([{ name: 'All books', status: 'owned', books }]) };
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  const share = (test: (l: string) => boolean) => lines.filter(test).length / lines.length;
+  const how = {
+    // Many titles have commas, so "Title, Author" is only believed when most lines look like it.
+    commas: lines.length > 1 && share((l) => looksLikeName(l.split(/,\s+/).at(-1)!) && /,\s/.test(l)) >= 0.5,
+    authorFirst: lines.length > 1 && share((l) => looksLikeName(l.replace(BULLET, '').split(/\s[-–—]\s/)[0]!) && !looksLikeName(l.split(/\s[-–—]\s/).at(-1)!) && /\s[-–—]\s/.test(l)) > 0.6,
+  };
+  const books: ShelfGroup['books'] = [];
+  const headings: ShelfGroup['books'] = [];
+  let author = '';
+  lines.forEach((line, i) => {
+    const isListed = (l: string | undefined) => !!l && (BULLET.test(l) || /^\s{2,}|^\t/.test(l));
+    if (/:\s*$/.test(line) || (!isListed(line) && isListed(lines[i + 1]) && !/\sby\s|\s[-–—]\s/.test(line) && lines.filter(isListed).length >= lines.length / 2)) {
+      const name = line.replace(/:\s*$/, '').trim();
+      author = looksLikeName(name) ? name : '';
+      if (!author) headings.push({ title: name, author: '' });
+      return;
+    }
+    const book = bookFromLine(line, how);
+    if (book) books.push(book.author || !author ? book : { ...book, author });
+  });
+  return {
+    source: 'text',
+    unreadable: 0,
+    groups: nonEmpty([
+      { name: 'All books', status: 'owned', books },
+      { name: 'Lines that may be headings', status: 'skip', books: headings },
+    ]),
+  };
 }
 
 /** Excel on Windows still saves CSV files in older encodings, which would garble "é". */
@@ -410,7 +537,9 @@ export function decodeText(bytes: ArrayBuffer): string {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    return new TextDecoder('windows-1252').decode(bytes);
+    // Whole words of letters above 0xC0 are Cyrillic. In Western languages accents stand alone.
+    const western = new TextDecoder('windows-1252').decode(bytes);
+    return (western.match(/[À-ÿ]{4,}/g)?.length ?? 0) > 2 ? new TextDecoder('windows-1251').decode(bytes) : western;
   }
 }
 
@@ -436,6 +565,9 @@ export async function draftFromFile(file: File): Promise<ImportDraft> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const start = String.fromCharCode(...bytes.slice(0, 4));
   if (start === 'SQLi') return draftFromCalibreDb(bytes);
+  if (start === 'PK\x03\x04' && decodeText(bytes.slice(0, 120).buffer).includes('opendocument')) {
+    throw new ImportError('This is an OpenDocument file. Save it as Excel (.xlsx) or CSV and import that.');
+  }
   if (start === 'PK\x03\x04') return draftFromSheets(await readWorkbook(file));
   if (start === '\xd0\xcf\x11\xe0') {
     try {
@@ -478,11 +610,11 @@ function tableFromMarkup(text: string): Table {
 }
 
 /** A copy of the library that this app, Excel and other book apps can read. */
-export function toCsv(books: { title: string; author: string; isbn?: string; year?: number; status: Status; addedAt?: string }[]): string {
+export function toCsv(books: { title: string; author: string; isbn?: string; year?: number; status: Status; addedAt?: string; also?: string }[]): string {
   return Papa.unparse(
     {
-      fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added'],
-      data: books.map((b) => [b.title, b.author, b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '']),
+      fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added', 'Additional Authors'],
+      data: books.map((b) => [b.title, b.author, b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '', b.also ?? '']),
     },
     { escapeFormulae: true },
   );

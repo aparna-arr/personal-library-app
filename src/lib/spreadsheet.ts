@@ -14,7 +14,9 @@ export async function readWorkbook(file: Blob): Promise<SheetRows[]> {
   const text = (cell: unknown) => (cell instanceof Date ? cell.toISOString().slice(0, 10) : String(cell ?? ''));
   return sheets.map(({ sheet: name, data }) => {
     const info = hidden.get(name);
-    const filled = data.map((row, r) => ({ row: row.map(text), hidden: !!info?.rows.has(r + 1) })).filter(({ row }) => row.some((c) => c.trim()));
+    const cells = data.map((row) => row.map(text));
+    for (const merge of info?.merges ?? []) fillDown(cells, merge);
+    const filled = cells.map((row, r) => ({ row, hidden: !!info?.rows.has(r + 1) })).filter(({ row }) => row.some((c) => c.trim()));
     return {
       name,
       rows: filled.filter((r) => !r.hidden).map((r) => r.row),
@@ -40,7 +42,26 @@ interface Hidden {
   sheet: boolean;
   /** Row numbers as Excel shows them, from 1. */
   rows: Set<number>;
+  merges: Merge[];
 }
+
+export interface Merge {
+  top: number;
+  bottom: number;
+  column: number;
+}
+
+/** A name in a cell merged over several rows belongs to each of those rows. Counts from 0. */
+export function fillDown(rows: Table, { top, bottom, column }: Merge) {
+  const value = rows[top]?.[column] ?? '';
+  for (let r = top + 1; r <= bottom && r < rows.length; r++) {
+    const row = (rows[r] ??= []);
+    while (row.length <= column) row.push('');
+    row[column] = value;
+  }
+}
+
+const columnNumber = (letters: string) => [...letters].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
 
 /** The reader above does not say what is hidden, so look that up in the workbook itself. */
 async function readHidden(file: Blob): Promise<Map<string, Hidden>> {
@@ -58,7 +79,10 @@ async function readHidden(file: Blob): Promise<Map<string, Hidden>> {
     for (const [tag] of xml.matchAll(/<(?:\w+:)?row\s[^>]*>/g)) {
       if (/\shidden="(1|true)"/.test(tag)) rows.add(Number(/\sr="(\d+)"/.exec(tag)?.[1]));
     }
-    result.set(sheet.getAttribute('name') ?? '', { sheet: /hidden/i.test(sheet.getAttribute('state') ?? ''), rows });
+    const merges = [...xml.matchAll(/<(?:\w+:)?mergeCell\s[^>]*ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/g)]
+      .filter(([, from, , to]) => from === to)
+      .map(([, column, top, , bottom]) => ({ column: columnNumber(column!), top: Number(top) - 1, bottom: Number(bottom) - 1 }));
+    result.set(sheet.getAttribute('name') ?? '', { sheet: /hidden/i.test(sheet.getAttribute('state') ?? ''), rows, merges });
   }
   return result;
 }

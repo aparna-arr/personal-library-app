@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { DuplicateFinder } from '../lib/match';
 import { LibraryIndex } from '../lib/search';
 import { sortBooks, SORTS, type SortBy } from '../lib/sort';
 import type { AddResult, LibraryStore } from '../lib/store';
@@ -39,6 +40,8 @@ export function App({ store }: { store: LibraryStore }) {
   const [toast, setToast] = useState<Toast>();
   const [shown, setShown] = useState(PAGE);
   const input = useRef<HTMLInputElement>(null);
+  const guard = useRef<(() => boolean) | undefined>(undefined);
+  const bar = useRef<HTMLElement>(null);
 
   const reload = useCallback(async () => setBooks(await store.all()), [store]);
   useEffect(() => void reload(), [reload]);
@@ -53,6 +56,7 @@ export function App({ store }: { store: LibraryStore }) {
   const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
   const searching = query.trim().length > 0;
   const results = useMemo(() => index.search(query), [index, query]);
+  const near = useMemo(() => (searching && !results.length ? index.near(query) : []), [index, query, results]);
   const sorted = useMemo(() => sortBooks(books ?? [], sortBy), [books, sortBy]);
   // Search results stay in order of how well they match.
   const visible = searching ? results : sorted.filter((b) => b.status === filter);
@@ -71,7 +75,7 @@ export function App({ store }: { store: LibraryStore }) {
       text: changed
         ? incoming.length === 1
           ? `Added ${incoming[0]!.title}`
-          : `Added ${plural(changed, 'book')}${updated ? `, updated ${updated.toLocaleString()}` : ''}${result.skipped ? `. ${result.skipped.toLocaleString()} already in your library` : ''}`
+          : `Added ${plural(changed, 'book')}${updated ? `, updated ${updated.toLocaleString()}` : ''}${result.skipped ? `. ${result.skipped.toLocaleString()} ${before.size ? 'already in your library' : 'repeated'}` : ''}`
         : updated
           ? `Updated ${plural(updated, 'book')}`
           : incoming.length === 1
@@ -91,6 +95,8 @@ export function App({ store }: { store: LibraryStore }) {
   const save = async (book: Book) => {
     await store.put([book]);
     await reload();
+    const twin = new DuplicateFinder((books ?? []).filter((b) => b.id !== book.id)).find(book);
+    if (twin) setToast({ text: `You also have ${twin.title} in your library` });
   };
 
   const saveAll = async (changed: Book[]) => {
@@ -113,9 +119,18 @@ export function App({ store }: { store: LibraryStore }) {
     setToast({ text: `Removed ${book.title}`, undo: () => save(book) });
   };
 
+  // Messages sit above the buttons, which grow with the text size of the phone.
+  useEffect(() => {
+    if (!bar.current) return;
+    const watch = new ResizeObserver(() => document.documentElement.style.setProperty('--bar', `${bar.current?.offsetHeight ?? 82}px`));
+    watch.observe(bar.current);
+    return () => watch.disconnect();
+  }, [!books?.length]);
+
   // Set before the screen is painted, so a quick press of the back button never acts on the previous screen.
   useLayoutEffect(() => {
     window.goBack = () => {
+      if (guard.current?.()) return true;
       if (open) setOpen(open.sheet === 'add' && open.mode !== 'menu' && !open.query ? { sheet: 'add', mode: 'menu' } : undefined);
       else if (query) setQuery('');
       else return false;
@@ -233,6 +248,22 @@ export function App({ store }: { store: LibraryStore }) {
                   <button class="primary" onClick={() => setOpen({ sheet: 'add', mode: 'title', query: query.trim() })}>
                     <Icon name="plus" /> Add this book
                   </button>
+                  {near.length > 0 && (
+                    <div class="near">
+                      <h3>Close to what you typed</h3>
+                      <ul class="books">
+                        {near.map((b) => (
+                          <li key={b.id}>
+                            <button class="book" onClick={() => setOpen({ sheet: 'book', id: b.id })}>
+                              <Cover book={b} />
+                              <BookText book={b} />
+                              <Badge status={b.status} />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </section>
               ) : (
                 <section class="none">
@@ -243,14 +274,17 @@ export function App({ store }: { store: LibraryStore }) {
         )}
       </main>
 
-      <nav class="actions" aria-label="Actions">
-        <PhotoButton class="action strong" camera onPhoto={check}>
-          <Icon name="camera" /> Check a book
-        </PhotoButton>
-        <button class="action" onClick={() => setOpen({ sheet: 'add', mode: 'menu' })}>
-          <Icon name="plus" /> Add books
-        </button>
-      </nav>
+      {/* An empty library already shows every way to add books. */}
+      {books.length > 0 && (
+        <nav class="actions" ref={bar} aria-label="Actions">
+          <PhotoButton class="action strong" camera onPhoto={check}>
+            <Icon name="camera" /> Check a book
+          </PhotoButton>
+          <button class="action" onClick={() => setOpen({ sheet: 'add', mode: 'menu' })}>
+            <Icon name="plus" /> Add books
+          </button>
+        </nav>
+      )}
 
       {open?.sheet === 'add' && (
         <AddSheet
@@ -277,7 +311,7 @@ export function App({ store }: { store: LibraryStore }) {
           }}
         />
       )}
-      {openBook && <BookSheet key={openBook.id} book={openBook} onSave={save} onRemove={remove} onClose={close} />}
+      {openBook && <BookSheet key={openBook.id} book={openBook} onSave={save} onRemove={remove} onClose={close} guard={guard} />}
       {open?.sheet === 'authors' && <AuthorsSheet books={books} note={authors.waiting} onSave={saveAll} onClose={close} />}
       {open?.sheet === 'settings' && <SettingsSheet books={books} onRemoveAll={removeAll} onClose={close} />}
 
