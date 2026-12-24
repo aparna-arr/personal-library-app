@@ -26,7 +26,10 @@ class PhoneTestActivity : ComponentActivity() {
         button("Camera") { phone.choose(images = true, camera = true) { show("camera", it) } }
         button("Save") { phone.saveCsv("my-library-test.csv", "\uFEFFTitle,Author\r\nÉmile,Zola\r\n") }
         val backups = Backups(applicationContext)
-        button("Automatic backup") { log("backup ${backups.save("Title,Author\r\nÉmile,Zola\r\n")} last=${backups.last()}") }
+        fun backUp() = log("backup ${backups.save("Title,Author\r\nÉmile,Zola\r\n")} last=${backups.last()}")
+        button("Automatic backup") { backUp() }
+        // For trying many dates in a row: adb shell am start -S -n app.library.books/.PhoneTestActivity --ez backup true
+        if (intent.getBooleanExtra("backup", false)) backUp()
         setContentView(list)
     }
 

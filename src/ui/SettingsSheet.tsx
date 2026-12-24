@@ -31,7 +31,7 @@ export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; 
               The app also saves a copy by itself after you make changes, in the Download folder under My Library. It keeps three at most: the newest, and up to two that are about a week apart. They stay there if you remove the app. If you lose the phone they are lost too, so save a copy somewhere else as well.
             </p>
             <p class={backupFailed() ? 'error' : 'good'} role="status">
-              {backupFailed() ? 'The last automatic backup could not be saved. The phone may be full.' : last ? `Last automatic backup: ${new Date(last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : 'No automatic backup yet.'}
+              {backupFailed() ? 'The last automatic backup could not be saved. The phone may be full. The app will try again.' : last ? `Last automatic backup: ${new Date(last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : 'No automatic backup yet.'}
             </p>
           </>
         )}
