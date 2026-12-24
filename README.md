@@ -16,10 +16,11 @@ It is an Android app. The same code also runs as a web app in a browser. There i
 - Sort the list by title, author last name or date added.
 - Import a Goodreads or StoryGraph export, a CSV file, an Excel file (.xlsx or .xls) or a text list. Missing authors are looked up.
 - Import a Calibre library by choosing its `metadata.db` file, or a CSV catalog made by Calibre. Choose the newest copy again later to add new books and take over changes.
+- The Android app saves a backup by itself after changes, in `Download/My Library`. It keeps three at most: the newest, and up to two about a week apart.
 - Search for a title or author and pick from the suggestions.
 - Photograph a shelf. The app reads the spines, looks each one up, and lets you check the list before adding it.
 
-Books you want but do not own are kept on a separate list, so a "to read" shelf from Goodreads does not count as owned. Duplicates are skipped, including other editions of the same book.
+Books you want to read, and books you have read but do not own, are kept on separate lists. A "read" shelf from Goodreads or StoryGraph does not count as owned unless the file says so. Duplicates are skipped, including other editions of the same book.
 
 ## Good to know
 

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import initSqlJs from 'sql.js';
 import { booksFromCalibreDb } from '../src/lib/calibre';
 import { decodeText, draftFromFile, draftFromPaste, draftFromSheets, draftFromTable, draftFromText, parseCsv, tidyAuthor, toCsv } from '../src/lib/importers';
-import { bestPhotoMatches, explainsCover, maybeSameBook, photoScore, sameAuthor, sameBook, strangeLine, SURE, withoutTaglines } from '../src/lib/match';
+import { DuplicateFinder, bestPhotoMatches, explainsCover, maybeSameBook, photoScore, sameAuthor, sameBook, strangeLine, SURE, withoutTaglines } from '../src/lib/match';
 import { chooseAuthor, splitAtComma } from '../src/lib/authors';
 import { authorKey, sortBooks } from '../src/lib/sort';
 import { LibraryIndex } from '../src/lib/search';
@@ -115,7 +115,7 @@ on two lines",,,0,0
     expect(draft.source).toBe('goodreads');
     expect(draft.groups.map((g) => [g.name, g.status, g.books.map((b) => b.title)])).toEqual([
       ['Marked as owned', 'owned', ['Beloved']],
-      ['Read', 'owned', ['Dune (Dune, #1)']],
+      ['Read', 'read', ['Dune (Dune, #1)']],
       ['Want to read', 'wanted', ['Emma']],
     ]);
     expect(draft.groups[1]!.books[0]).toMatchObject({ isbn: '9780441013593', year: 1965 });
@@ -386,10 +386,10 @@ describe('found by the audit', () => {
     const draft = draftFromTable([['Title', 'Author', 'Status'], ['Dune', 'F H', 'Owned'], ['Babel', 'R K', 'Wishlist'], ['Emma', 'J A', 'Lent to Sam'], ['It', 'S K', 'Sold']]);
     expect(draft.groups.map((g) => [g.status, g.books.map((b) => b.title)])).toEqual([['owned', ['Dune', 'Emma']], ['wanted', ['Babel']], ['skip', ['It']]]);
   });
-  it('believes "No" in StoryGraph once some books say "Yes"', () => {
+  it('counts only StoryGraph books marked as owned', () => {
     const csv = (a: string) => `Title,Authors,Read Status,Owned?\nEmma,Jane Austen,read,${a}\nPiranesi,Susanna Clarke,read,No`;
     expect(owned(draftFromTable(parseCsv(csv('Yes'))))).toHaveLength(1);
-    expect(owned(draftFromTable(parseCsv(csv('No'))))).toHaveLength(2);
+    expect(owned(draftFromTable(parseCsv(csv('No'))))).toHaveLength(0);
   });
   it.each([
     ['tables side by side', [['Fiction', '', 'Facts', ''], ['Title', 'Author', 'Title', 'Author'], ['Dune', 'Frank Herbert', 'Cosmos', 'Carl Sagan']], [['Dune', 'Frank Herbert'], ['Cosmos', 'Carl Sagan']]],
@@ -496,13 +496,13 @@ describe('found by the second audit', () => {
     expect(own('Owned', ['Yes (paperback)', 'Owned x2', '2 copies', 'Kindle', 'ja', 'x'])).toBe(6);
     expect(own('Owned', ['No', '', '0', 'not yet', '-', 'wishlist'])).toBe(0);
     expect(own('Wishlist', ['Yes', '', 'x'])).toBe(1);
-    expect(own('Reading Status', ['Want to Read', 'Read'])).toBe(1);
+    expect(own('Reading Status', ['Want to Read', 'Read', ''])).toBe(1);
     expect(own('Collections', ['Wishlist', 'Your library', 'Read but unowned'])).toBe(1);
   });
   it('reads Goodreads shelves that say what is owned', () => {
     const row = (title: string, shelf: string, shelves = '') => [title, 'A Writer', shelf, shelves, '0'];
     expect(groups([['Title', 'Author', 'Exclusive Shelf', 'Bookshelves', 'Owned Copies'], row('Aa', 'wishlist'), row('Bb', 'sold'), row('Cc', 'to-read', 'to-read, owned'), row('Dd', 'read')])).toEqual({
-      'owned Marked as owned': ['Cc'], 'wanted Wishlist': ['Aa'], 'skip Sold': ['Bb'], 'owned Read': ['Dd'],
+      'owned Marked as owned': ['Cc'], 'wanted Wishlist': ['Aa'], 'skip Sold': ['Bb'], 'read Read': ['Dd'],
     });
   });
   it('reads "Last, First - Title" and leaves out web addresses', () => {
@@ -551,9 +551,60 @@ describe('found by the second audit', () => {
     expect(planAdd([one, { ...one, id: 'b' }], two, { bulk: true, backup: true }).added).toHaveLength(0);
   });
   it('believes an Owned column over a reading status', () => {
-    expect(groups([['Title', 'Author', 'Owned', 'Reading Status'], ['Dune', 'A B', 'Yes', 'To read'], ['Emma', 'A B', 'No', 'To read'], ['It', 'A B', 'N/A', 'Read']])).toEqual({ 'owned Owned': ['Dune'], 'wanted Not marked as owned': ['It'], 'wanted Marked as wanted': ['Emma'] });
+    expect(groups([['Title', 'Author', 'Owned', 'Reading Status'], ['Dune', 'A B', 'Yes', 'To read'], ['Emma', 'A B', 'No', 'To read'], ['It', 'A B', 'N/A', 'Read']])).toEqual({ 'owned Owned': ['Dune'], 'read Marked as read': ['It'], 'wanted Marked as wanted': ['Emma'] });
     expect(groups([['Title', 'Author', 'Wishlist'], ['Dune', 'A B', 'Wishlist'], ['Emma', 'A B', '']])).toEqual({ 'owned Owned': ['Emma'], 'wanted Marked as wanted': ['Dune'] });
     expect(groups([['Title', 'Author', 'Collection'], ['Dune', 'A B', 'Lost Worlds'], ['Emma', 'A B', 'Need to sort']])).toEqual({ 'owned All books': ['Dune', 'Emma'] });
-    expect(groups([['Title', 'Author', 'Exclusive Shelf'], ['Aa', 'A B', 'home-library'], ['Bb', 'A B', 'owned-tbr'], ['Cc', 'A B', 'gave-up'], ['Dd', 'A B', 'library-book']])).toEqual({ 'owned Home library': ['Aa'], 'owned Owned tbr': ['Bb'], 'owned Gave up': ['Cc'], 'skip Library book': ['Dd'] });
+    expect(groups([['Title', 'Author', 'Exclusive Shelf'], ['Aa', 'A B', 'home-library'], ['Bb', 'A B', 'owned-tbr'], ['Cc', 'A B', 'gave-up'], ['Dd', 'A B', 'library-book']])).toEqual({ 'owned Home library': ['Aa'], 'owned Owned tbr': ['Bb'], 'read Gave up': ['Cc'], 'skip Library book': ['Dd'] });
+  });
+});
+
+describe('books that were read but are not owned', () => {
+  const added = '2020-01-01T00:00:00.000Z';
+  const mine = (title: string, status: 'owned' | 'wanted' | 'read', rest = {}) => ({ id: title, title, author: 'A Writer', status, addedAt: added, ...rest });
+  const file = (title: string, status: 'owned' | 'wanted' | 'read', rest = {}) => ({ title, author: 'A Writer', status, ...rest });
+  const bulk = { bulk: true };
+  it('never takes an owned book away unless asked', () => {
+    expect(planAdd([mine('Dune', 'owned')], [file('Dune', 'read')], bulk)).toMatchObject({ added: [], demoted: [], updated: [] });
+    expect(planAdd([mine('Dune', 'owned')], [file('Dune', 'read', { notOwned: true })], bulk).demoted).toMatchObject([{ id: 'Dune', status: 'read' }]);
+  });
+  it('moves a wanted book once it is read, and a read book once it is owned', () => {
+    expect(planAdd([mine('Dune', 'wanted')], [file('Dune', 'read')], bulk).updated).toMatchObject([{ status: 'read' }]);
+    expect(planAdd([mine('Dune', 'wanted', { statusChosen: true })], [file('Dune', 'read')], bulk).updated).toEqual([]);
+    expect(planAdd([mine('Dune', 'read')], [file('Dune', 'owned')], bulk).promoted).toMatchObject([{ status: 'owned' }]);
+    expect(planAdd([mine('Dune', 'read')], [file('Dune', 'wanted')]).updated).toMatchObject([{ status: 'wanted' }]);
+  });
+  it('comes back from a backup', () => {
+    const { groups } = draftFromTable(parseCsv(toCsv([mine('Dune', 'read'), mine('Emma', 'owned'), mine('It', 'wanted')])));
+    expect(groups.map((g) => [g.status, g.books.map((b) => b.title)])).toEqual([['owned', ['Emma']], ['wanted', ['It']], ['read', ['Dune']]]);
+  });
+});
+
+describe('titles that look different', () => {
+  it.each([
+    ["Harry Potter and the Philosopher's Stone", "Harry Potter and the Sorcerer's Stone (Harry Potter, #1)", 'J.K. Rowling', true],
+    ['And Then There Were None', 'Ten Little Indians', 'Agatha Christie', true],
+    ['Northern Lights', 'The Golden Compass', 'Nora Roberts', false],
+    ['1963-11-22', '11/22/63', 'Stephen King', true],
+    ['The Colour of Magic', 'The Color of Magic', 'Terry Pratchett', true],
+  ])('compares %s and %s', (a, b, author, same) => {
+    expect(sameBook({ title: a, author }, { title: b, author })).toBe(same);
+    expect(!!new DuplicateFinder([{ title: a, author }]).find({ title: b, author })).toBe(same);
+  });
+  it('finds a book by its other title', () => {
+    const index = new LibraryIndex([{ id: '1', title: "Harry Potter and the Sorcerer's Stone", author: 'J.K. Rowling', status: 'owned', addedAt: '' }, { id: '2', title: '11/22/63', author: 'Stephen King', status: 'owned', addedAt: '' }]);
+    expect(index.find('philosophers stone')).toMatchObject({ sure: true, books: [{ id: '1' }] });
+    expect(index.find('11/22/63').books[0]?.id).toBe('2');
+  });
+  it('gives back a title that Excel took for a date', () => {
+    expect(draftFromTable([['Title', 'Author'], ['1963-11-22', 'Stephen King']]).groups[0]!.books[0]!.title).toBe('11/22/63');
+  });
+  it('points out nearly the same title twice in one file, and still adds both', () => {
+    const plan = planAdd([], ['Educated', 'Educated: A Story of Family'].map((title) => ({ title, author: 'Tara Westover', status: 'owned' as const })), { bulk: true });
+    expect(plan.added).toHaveLength(2);
+    expect(plan.alike.map((b) => b?.title)).toEqual([undefined, 'Educated']);
+  });
+  it('keeps titles in capitals, but not headings', () => {
+    const { groups } = draftFromTable([['Title', 'Author'], ['BOOKS IN THE ATTIC', ''], ['MAUS', ''], ['WATCHMEN', ''], ['Dune', 'Frank Herbert'], ['Emma', 'Jane Austen'], ['It', 'Stephen King']]);
+    expect(groups.map((g) => [g.status, g.books.map((b) => b.title)])).toEqual([['owned', ['MAUS', 'WATCHMEN', 'Dune', 'Emma', 'It']], ['skip', ['BOOKS IN THE ATTIC']]]);
   });
 });

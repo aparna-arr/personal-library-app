@@ -80,6 +80,17 @@ export function looksLikeName(s: string): boolean {
   );
 }
 
+/** Excel takes the title "11/22/63" for a date and stores 1963-11-22. Gives back what was typed. */
+export function undate(title: string): string {
+  const [, y1, m1, d1, m2, d2, y2] = title.trim().match(/^(?:(\d{4})-(\d\d)-(\d\d)|(\d{1,2})\/(\d{1,2})\/(\d{4}))$/) ?? [];
+  const [year, month, day] = [y1 ?? y2, m1 ?? m2, d1 ?? d2];
+  return year ? `${Number(month)}/${Number(day)}/${year.slice(2)}` : title;
+}
+
+const BRITISH: Record<string, string> = { colour: 'color', colours: 'colors', centre: 'center', grey: 'gray', honour: 'honor', favourite: 'favorite', neighbour: 'neighbor', theatre: 'theater', goodnight: 'good night', armour: 'armor', harbour: 'harbor', labour: 'labor', jewellery: 'jewelry', saviour: 'savior', travellers: 'travelers', traveller: 'traveler' };
+/** Spells words one way, so "The Colour of Magic" is "The Color of Magic". */
+export const oneSpelling = (tokens: string[]) => tokens.flatMap((t) => (Object.hasOwn(BRITISH, t) ? BRITISH[t]!.split(' ') : [t]));
+
 const ARTICLES = new Set(['a', 'an', 'the']);
 export const withoutArticle = (tokens: string[]) =>
   tokens.length > 1 && ARTICLES.has(tokens[0]!) ? tokens.slice(1) : tokens;

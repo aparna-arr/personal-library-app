@@ -1,14 +1,13 @@
 import { useState } from 'preact/hooks';
-import { toCsv } from '../lib/importers';
 import type { Book } from '../lib/types';
 import { prepareReader } from '../ocr/client';
-import { IN_APK, saveCsv } from '../platform';
+import { backupFailed, backupText, IN_APK, saveCsv } from '../platform';
 import { plural, Progress, readingLabel, Sheet } from './parts';
 
 export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; onRemoveAll: () => void; onClose: () => void }) {
   const [reader, setReader] = useState<number | 'ready' | 'failed'>();
   const [sure, setSure] = useState(false);
-  const download = () => saveCsv(`my-library-${new Date().toISOString().slice(0, 10)}.csv`, '\uFEFF' + toCsv(books));
+  const download = () => saveCsv(`my-library-${new Date().toISOString().slice(0, 10)}.csv`, backupText(books));
   const prepare = async () => {
     setReader(0);
     try {
@@ -18,6 +17,7 @@ export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; 
       setReader('failed');
     }
   };
+  const last = window.AndroidApp?.lastBackup?.() ?? 0;
   return (
     <Sheet title="Backup and settings" onClose={onClose}>
       <section class="setting">
@@ -25,6 +25,16 @@ export function SettingsSheet({ books, onRemoveAll, onClose }: { books: Book[]; 
         <p>
           Your library is saved only {IN_APK ? 'in this app on this phone' : 'in this browser on this device'}. Save a copy now and then. To restore it, or to move it to another device, import the file there. It is a CSV file, which Excel can open too.
         </p>
+        {IN_APK && (
+          <>
+            <p>
+              The app also saves a copy by itself after you make changes, in the Download folder under My Library. It keeps three at most: the newest, and up to two that are about a week apart. They stay there if you remove the app. If you lose the phone they are lost too, so save a copy somewhere else as well.
+            </p>
+            <p class={backupFailed() ? 'error' : 'good'} role="status">
+              {backupFailed() ? 'The last automatic backup could not be saved. The phone may be full.' : last ? `Last automatic backup: ${new Date(last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : 'No automatic backup yet.'}
+            </p>
+          </>
+        )}
         <button class="primary" disabled={!books.length} onClick={download}>Save a backup of {plural(books.length, 'book')}</button>
       </section>
       {!IN_APK && (

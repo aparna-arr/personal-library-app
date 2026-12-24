@@ -7,7 +7,7 @@ import { toIsbn13 } from '../lib/text';
 import type { Book, NewBook, Status } from '../lib/types';
 import { AuthorsSheet, useAuthorLookup } from './Authors';
 import { AddSheet, type AddMode } from './AddSheet';
-import { lostPhoto } from '../platform';
+import { lostPhoto, useBackup } from '../platform';
 import { BookSheet } from './BookSheet';
 import { CheckSheet } from './CheckSheet';
 import { SettingsSheet } from './SettingsSheet';
@@ -66,6 +66,7 @@ export function App({ store }: { store: LibraryStore }) {
 
   // Searches the person is waiting for go first.
   const authors = useAuthorLookup(store, books, reload, open?.sheet === 'add' || open?.sheet === 'check');
+  useBackup(books);
   const index = useMemo(() => new LibraryIndex(books ?? []), [books]);
   const searching = query.trim().length > 0;
   const { books: results, sure } = useMemo(() => index.find(query), [index, query]);
@@ -100,11 +101,14 @@ export function App({ store }: { store: LibraryStore }) {
     await reload();
     const changed = result.added.length + result.promoted.length;
     const updated = result.updated.length;
-    const filled = !changed && !updated ? result.linked.length : 0;
+    const moved = result.demoted.length;
+    const filled = !changed && !updated && !moved ? result.linked.length : 0;
     setToast({
-      text: changed
+      text: moved
+        ? `Moved ${plural(moved, 'book')} to Read, not owned${changed ? `, added ${changed.toLocaleString()}` : ''}`
+        : changed
         ? incoming.length === 1
-          ? `Added ${incoming[0]!.title}${incoming[0]!.status === 'wanted' ? ' to Want to read' : ''}`
+          ? `Added ${incoming[0]!.title}${{ owned: '', wanted: ' to Want to read', read: ' to Read, not owned' }[incoming[0]!.status]}`
           : `Added ${plural(changed, 'book')}${updated ? `, updated ${updated.toLocaleString()}` : ''}${result.skipped ? `. ${result.skipped.toLocaleString()} ${before.size ? 'already in your library' : 'repeated'}` : ''}`
         : updated
           ? `Updated ${plural(updated, 'book')}`
@@ -113,10 +117,10 @@ export function App({ store }: { store: LibraryStore }) {
           : incoming.length === 1
           ? 'That book is already in your library'
           : 'All of these are already in your library',
-      ...((changed || updated || filled) && {
+      ...((changed || updated || moved || filled) && {
         undo: async () => {
           await store.remove(result.added.map((b) => b.id));
-          await store.put([...result.promoted, ...result.updated, ...result.linked].map((b) => before.get(b.id)!).filter(Boolean));
+          await store.put([...result.promoted, ...result.demoted, ...result.updated, ...result.linked].map((b) => before.get(b.id)!).filter(Boolean));
           await reload();
         },
       }),
@@ -237,6 +241,11 @@ export function App({ store }: { store: LibraryStore }) {
                 <button aria-pressed={filter === 'wanted'} onClick={() => setFilter('wanted')}>
                   Want to read <span>{count('wanted').toLocaleString()}</span>
                 </button>
+                {(count('read') > 0 || filter === 'read') && (
+                  <button aria-pressed={filter === 'read'} onClick={() => setFilter('read')}>
+                    Read, not owned <span>{count('read').toLocaleString()}</span>
+                  </button>
+                )}
               </div>
             )}
             {!searching && authors.note && (
@@ -281,7 +290,7 @@ export function App({ store }: { store: LibraryStore }) {
               (searching ? (
                 <section class="none">
                   <h2>{isIsbn ? 'No book with this ISBN' : 'Not in your library'}</h2>
-                  <p>{isIsbn ? 'None of your books has this ISBN. Many lists come without ISBNs, so search for the title too.' : `Nothing you own or want matches “${query.trim()}”.`}</p>
+                  <p>{isIsbn ? 'None of your books has this ISBN. Many lists come without ISBNs, so search for the title too.' : `Nothing in your library matches “${query.trim()}”.`}</p>
                   <button class="primary" onClick={() => setOpen({ sheet: 'add', mode: 'title', query: query.trim() })}>
                     <Icon name="plus" /> Add this book
                   </button>
@@ -304,7 +313,7 @@ export function App({ store }: { store: LibraryStore }) {
                 </section>
               ) : (
                 <section class="none">
-                  <p>{filter === 'wanted' ? 'Books you want to read but do not own show up here.' : 'You have not added any books you own yet.'}</p>
+                  <p>{{ owned: 'You have not added any books you own yet.', wanted: 'Books you want to read but do not own show up here.', read: 'Books you have read but do not own show up here.' }[filter]}</p>
                 </section>
               ))}
           </>
@@ -379,7 +388,7 @@ export function App({ store }: { store: LibraryStore }) {
 export const Badge = ({ status }: { status: Status }) => (
   <span class={`badge ${status}`}>
     {status === 'owned' && <Icon name="check" />}
-    {status === 'owned' ? 'Owned' : 'Not owned, on your list'}
+    {{ owned: 'Owned', wanted: 'Not owned, on your list', read: 'Not owned, but read' }[status]}
   </span>
 );
 

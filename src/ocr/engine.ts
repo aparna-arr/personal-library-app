@@ -45,27 +45,22 @@ export class OcrEngine {
   async read(image: Pixels, detail: number, onProgress?: (done: number, total: number) => void) {
     const boxes = await this.detect(image, detail);
     const lines: TextLine[] = [];
-    // Spines nearly always run the same way on one shelf, so try that way first.
-    let down = 0;
-    let up = 0;
+    // Spines nearly always run the same way on one shelf, and a cover may be upside down, so try the usual way first.
+    const upright = { plain: 0, turned: 0 };
+    const level = { plain: 0, turned: 0 };
     for (let i = 0; i < boxes.length; i++) {
       const box = boxes[i]!;
-      let line: { text: string; confidence: number };
-      if (isUpright(box)) {
-        const downFirst = down >= up;
-        line = await this.recognize(image, box, !downFirst);
-        let usedDown = downFirst;
-        if (down + up < 6 || line.confidence < 0.8) {
-          const other = await this.recognize(image, box, downFirst);
-          if (other.confidence > line.confidence) {
-            line = other;
-            usedDown = !downFirst;
-          }
+      const seen = isUpright(box) ? upright : level;
+      let turned = seen.turned > seen.plain;
+      let line = await this.recognize(image, box, turned);
+      if (seen.plain + seen.turned < (isUpright(box) ? 6 : 3) || line.confidence < 0.8) {
+        const other = await this.recognize(image, box, !turned);
+        if (other.confidence > line.confidence) {
+          line = other;
+          turned = !turned;
         }
-        if (line.confidence > 0.8) usedDown ? down++ : up++;
-      } else {
-        line = await this.recognize(image, box, false);
       }
+      if (line.confidence > 0.8) turned ? seen.turned++ : seen.plain++;
       if (line.confidence >= MIN_CONFIDENCE && /[\p{L}\p{N}]/u.test(line.text)) lines.push({ ...line, box });
       onProgress?.(i + 1, boxes.length);
     }

@@ -1,5 +1,6 @@
 import type { Book } from './types';
-import { distance, toIsbn13, typosAllowed, withDigits, withoutArticle, words } from './text';
+import { distance, oneSpelling, toIsbn13, typosAllowed, undate, withDigits, withoutArticle, words } from './text';
+import { otherTitles } from './titles';
 
 interface Entry {
   book: Book;
@@ -54,12 +55,13 @@ export class LibraryIndex {
   constructor(books: Book[]) {
     this.entries = books
       .map((book) => {
-        const title = words(book.title);
+        const title = words(undate(book.title));
         const digits = withRoman(withDigits(title));
+        const more = [...otherTitles(book.title, `${book.author} ${book.also ?? ''}`).flatMap(words), ...oneSpelling(title)].filter((t) => !title.includes(t));
         const author = words(`${book.author} ${book.also ?? ''}`);
         return {
           book,
-          title: digits.length === title.length && digits.every((d, i) => d === title[i]) ? title : [...title, ...digits],
+          title: digits.length === title.length && digits.every((d, i) => d === title[i]) ? [...title, ...more] : [...title, ...digits, ...more],
           author: [...author, ...joinedInitials(author), ...joinedNames(author)],
           sortKey: withoutArticle(title).join(' '),
           compact: digits.join(''),
@@ -88,7 +90,7 @@ export class LibraryIndex {
   private asTyped(query: string): Book[] {
     const isbn = /\d{9}/.test(query.replace(/[-\s]/g, '')) ? toIsbn13(query) : undefined;
     if (isbn) return this.entries.filter((e) => e.book.isbn === isbn).map((e) => e.book);
-    const terms = words(query);
+    const terms = words(undate(query));
     if (!terms.length) return this.all;
     const phrase = withoutArticle(terms).join(' ');
     const exact = this.rank(terms, phrase, false);
@@ -98,7 +100,7 @@ export class LibraryIndex {
     const compact = digits.join('');
     const joined = compact.length >= (NO_SPACES.test(compact) ? 1 : 4) ? this.entries.filter((e) => e.compact.includes(compact)).map((e) => e.book) : [];
     if (joined.length) return joined;
-    const useful = digits.filter((t) => !FILLER.has(t));
+    const useful = oneSpelling(digits).filter((t) => !FILLER.has(t));
     return useful.length ? this.rank(useful, useful.join(' '), false) : [];
   }
 

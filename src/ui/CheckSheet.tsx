@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { checkBook, loadPhoto, type CheckResult } from '../lib/photo';
 import type { AddResult } from '../lib/store';
-import type { Book, BookInfo, NewBook } from '../lib/types';
+import type { Book, BookInfo, NewBook, Status } from '../lib/types';
 import { Badge } from './App';
 import { BookText, Cover, Icon, PhotoButton, plural, Progress, readingLabel, Sheet } from './parts';
 
@@ -65,20 +65,20 @@ export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: P
           {result.also ? (
             <Verdict
               kind="unknown"
-              title={result.book.status === 'owned' ? `You own ${result.book.title}` : `${result.book.title} is on your list`}
+              title={result.book.status === 'owned' ? `You own ${result.book.title}` : result.book.status === 'read' ? `You read ${result.book.title}, but do not own it` : `${result.book.title} is on your list`}
               detail={`But the cover also says “${result.also}”. If that is part of the title, this is another book.`}
             />
           ) : (
             <Verdict
               kind={result.book.status}
-              title={result.book.status === 'owned' ? 'You own this' : 'You do not own this yet'}
-              detail={result.book.status === 'owned' ? 'It is already in your library.' : 'It is on your want to read list.'}
+              title={result.book.status === 'owned' ? 'You own this' : result.book.status === 'read' ? 'You do not own this' : 'You do not own this yet'}
+              detail={result.book.status === 'owned' ? 'It is already in your library.' : result.book.status === 'read' ? 'You have read it, but it is not marked as owned.' : 'It is on your want to read list.'}
             />
           )}
           <div class="book still"><Cover book={result.book} /><BookText book={result.book} /></div>
           {result.also && <SearchText text={[result.book.title, result.also].join(' ')} onSearch={onSearch} />}
-          {result.book.status === 'wanted' && (
-            <button class="primary wide" onClick={() => add(result.book, 'owned')}>I bought it</button>
+          {result.book.status !== 'owned' && (
+            <button class="primary wide" onClick={() => add(result.book, 'owned')}>{result.book.status === 'read' ? 'I own it' : 'I bought it'}</button>
           )}
         </>
       )}
@@ -146,7 +146,7 @@ export function CheckSheet({ file, books, onAdd, onClose, onRetry, onSearch }: P
   );
 }
 
-const Verdict = ({ kind, title, detail }: { kind: 'owned' | 'wanted' | 'absent' | 'unknown'; title: string; detail: string }) => (
+const Verdict = ({ kind, title, detail }: { kind: Status | 'absent' | 'unknown'; title: string; detail: string }) => (
   <div class={`verdict ${kind}`} role="status">
     {kind === 'owned' && <Icon name="check" />}
     <div>

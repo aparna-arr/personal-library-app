@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var web: WebView
 
     private lateinit var phone: Phone
+    private val backups by lazy { Backups(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -165,6 +166,12 @@ class MainActivity : ComponentActivity() {
     private inner class Bridge {
         @JavascriptInterface
         fun saveCsv(name: String, text: String) = runOnUiThread { phone.saveCsv(name, text) }
+
+        @JavascriptInterface
+        fun autoBackup(text: String): Boolean = backups.save(text)
+
+        @JavascriptInterface
+        fun lastBackup(): Double = backups.last().toDouble()
 
         @JavascriptInterface
         fun lostPhoto(): String = phone.takeLostPhoto().let { if (it.isEmpty()) "" else "$ORIGIN/${Phone.PHOTOS}/$it" }

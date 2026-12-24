@@ -48,9 +48,12 @@ interface Doc {
 }
 
 function toInfo(d: Doc): BookInfo {
+  // Translators, narrators and co-authors come after the author, and nothing says which of these they are.
+  const [author = '', ...others] = d.author_name ?? [];
   return {
     title: d.title!,
-    author: (d.author_name ?? []).slice(0, 3).join(', '),
+    author,
+    ...(others.length && { also: others.slice(0, 3).join(', ') }),
     ...(d.first_publish_year && { year: d.first_publish_year }),
     ...(d.cover_i && d.cover_i > 0 && { coverId: d.cover_i }),
   };
@@ -111,13 +114,18 @@ interface EditionRecord {
 
 /**
  * Finds a book by its number. A search gives the title of the first edition ever, which for a translation is in
- * another language, so the title of the edition itself is asked for too.
+ * another language, so the title of the edition itself is asked for too, unless the first title is `enough`.
  */
-export async function lookupIsbn(isbn: string, signal?: AbortSignal): Promise<Numbered | undefined> {
-  const [work] = await search({ q: `isbn:${isbn}` }, 1, signal);
+export async function lookupIsbn(isbn: string, signal?: AbortSignal, enough?: (book: BookInfo) => boolean): Promise<Numbered | undefined> {
+  const searching = search({ q: `isbn:${isbn}` }, 1, signal);
+  // Asked at the same time, because each answer can take seconds. A failure counts only where it is awaited.
+  const asking = request(`${HOST}/api/books?${new URLSearchParams({ bibkeys: `ISBN:${isbn}`, format: 'json', jscmd: 'data' })}`, 2, signal);
+  asking.catch(() => {});
+  const [work] = await searching;
+  if (work && enough?.(work)) return { ...work, isbn, otherTitles: [], ownTitle: false };
   let edition: EditionRecord | undefined;
   try {
-    const res = await request(`${HOST}/api/books?${new URLSearchParams({ bibkeys: `ISBN:${isbn}`, format: 'json', jscmd: 'data' })}`, 2, signal);
+    const res = await asking;
     edition = ((await res.json()) as Record<string, EditionRecord>)[`ISBN:${isbn}`];
   } catch (error) {
     signal?.throwIfAborted();

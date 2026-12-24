@@ -1,5 +1,6 @@
 import type { BookInfo } from './types';
-import { distance, looksLikeName, normalize, typosAllowed, withDigits, withoutArticle, words } from './text';
+import { distance, looksLikeName, normalize, oneSpelling, typosAllowed, undate, withDigits, withoutArticle, words } from './text';
+import { otherTitles } from './titles';
 
 interface TitleParts {
   main: string;
@@ -15,7 +16,8 @@ const KIND = /\s*[:;–—-]\s*(an?|the) ((?!graphic|comic)\p{L}+ )?(novel|novel
 const EDITION = /[([][^)\]]*\b(edition|anniversary|deluxe|paperback|hardcover|illustrated|annotated|reprint|classics|tie-in|unabridged|kindle|audiobook)\b[^)\]]*[)\]]/gi;
 const SERIES = /\(([^)]*?)[\s,]*(?:#|\bbook\s|\bvol(?:ume)?\b\.?)\s*([\d.]+)[^)]*\)/i;
 
-function titleParts(title: string): TitleParts {
+function titleParts(given: string): TitleParts {
+  const title = undate(given);
   const [, seriesName = '', series] = title.match(SERIES) ?? [];
   const bare =
     title
@@ -27,7 +29,7 @@ function titleParts(title: string): TitleParts {
       .replace(KIND, '')
       .replace(/^(.+), (the|an?)$/i, '$2 $1') || title;
   const cut = bare.search(/[:;]\s|\s[-–—]\s/);
-  const clean = (s: string) => withDigits(withoutArticle(words(s)).map((w) => (w === 'volume' ? 'vol' : w))).join(' ');
+  const clean = (s: string) => withDigits(withoutArticle(oneSpelling(words(s))).map((w) => (w === 'volume' ? 'vol' : w))).join(' ');
   const main = clean(cut > 0 ? bare.slice(0, cut) : bare);
   let full = clean(bare);
   // The volumes of a series that all have its name: "Saga (Saga, #2)" is not "Saga".
@@ -91,7 +93,9 @@ export function sameBook(a: BookInfo, b: BookInfo): boolean {
   if (a.isbn && a.isbn === b.isbn) return true;
   const x = titleParts(a.title);
   const y = titleParts(b.title);
-  if (!x.full || x.full !== y.full || (x.series && y.series && x.series !== y.series)) return false;
+  if (x.series && y.series && x.series !== y.series) return false;
+  const alike = !!x.full && (x.full === y.full || otherTitles(a.title, names(a)).some((t) => titleParts(t).full === y.full) || otherTitles(b.title, names(b)).some((t) => titleParts(t).full === x.full));
+  if (!alike) return false;
   return sameAuthor(names(a), names(b));
 }
 
@@ -119,18 +123,24 @@ export class DuplicateFinder<T extends BookInfo> {
     for (const b of books) this.add(b);
   }
 
+  /** A book sold under two titles is found under both. */
+  private keys = (book: BookInfo) => new Set([book.title, ...otherTitles(book.title, names(book))].map((t) => titleParts(t).main));
+
   add(book: T) {
     if (book.isbn) this.byIsbn.set(book.isbn, book);
-    const key = titleParts(book.title).main;
-    const list = this.byTitle.get(key);
-    if (list) list.push(book);
-    else this.byTitle.set(key, [book]);
+    for (const key of this.keys(book)) {
+      const list = this.byTitle.get(key);
+      if (list) list.push(book);
+      else this.byTitle.set(key, [book]);
+    }
   }
 
   /** Puts the new details of a book in place of the old ones. */
   replace(old: T, book: T) {
-    const list = this.byTitle.get(titleParts(old.title).main);
-    if (list?.includes(old)) list.splice(list.indexOf(old), 1);
+    for (const key of this.keys(old)) {
+      const list = this.byTitle.get(key);
+      if (list?.includes(old)) list.splice(list.indexOf(old), 1);
+    }
     this.add(book);
   }
 
@@ -177,14 +187,14 @@ export function photoScore(text: string, book: BookInfo): number {
   const { main } = titleParts(book.title);
   const titleWords = main.split(' ');
   const title = joined.includes(titleWords.join('')) && main.length >= 6 ? 1 : cover(titleWords);
-  const last = people(book.author).map((p) => p.last).filter((w) => w.length > 1);
+  const last = people(names(book)).map((p) => p.last).filter((w) => w.length > 1);
   // Names are often cut off at the edge of a spine: "Docto" for Doctorow, "Prau" for DuPrau.
   const cutOff = (w: string) => seen.some((s) => s.length >= 4 && (w.endsWith(s) || (s.length >= 5 && w.startsWith(s.slice(0, 5)))));
   const author = Math.max(0, ...last.map((w) => found(w) || (cutOff(w) ? 0.7 : 0)));
   // A short title alone ("It", "Emma") proves little without the author.
   const strong = main.replace(/ /g, '').length >= 10 && titleWords.length >= 2;
   // Text that neither title nor author explains suggests a different, longer title.
-  const known = new Set([...withDigits(words(book.title)), ...words(book.author)]);
+  const known = new Set([...withDigits(words(book.title)), ...words(names(book))]);
   const extra = seen.filter((s) => s.length > 3 && ![...known].some((k) => distance(s, k, 1) <= 1)).length;
   const doubt = author > 0 ? Math.min(0.15, extra * 0.03) : Math.min(0.3, extra * 0.06);
   return Math.max(0, (author > 0 || strong ? title * 0.8 + author * 0.2 : title * 0.55) - doubt);
@@ -279,9 +289,14 @@ export const SURE = 0.75;
 /** Enough to offer as a guess. */
 export const MAYBE = 0.5;
 
+/** The best fits, each with the title it goes by on the cover, which may be another one than in the library. */
 export function bestPhotoMatches<T extends BookInfo>(text: string, books: T[], limit = 3) {
   return books
-    .map((book) => ({ book, score: photoScore(text, book) }))
+    .map((book) => {
+      const variants: BookInfo[] = [book, ...otherTitles(book.title, names(book)).map((title) => ({ ...book, title }))];
+      const [best] = variants.map((shown) => ({ book, shown, score: photoScore(text, shown) })).sort((a, b) => b.score - a.score);
+      return best!;
+    })
     .filter((m) => m.score >= MAYBE)
     .sort((a, b) => b.score - a.score || b.book.title.length - a.book.title.length)
     .slice(0, limit);

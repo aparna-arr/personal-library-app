@@ -64,7 +64,7 @@ main .books li { content-visibility: auto; contain-intrinsic-size: auto 85px; }
 .badge { flex: none; max-width: 40%; display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 9px; font-size: 14px; line-height: 1.2; font-weight: 650; }
 .badge .icon { width: 16px; height: 16px; stroke-width: 3; }
 .badge.owned { background: var(--green); color: var(--on-green); }
-.badge.wanted { color: var(--amber); padding-right: 0; }
+.badge.wanted, .badge.read { color: var(--amber); padding-right: 0; }
 .add-mark { color: var(--green); width: 44px; display: grid; place-items: center; }
 .load-more { height: 1px; }
 
@@ -112,6 +112,10 @@ form.row > .primary { flex: none; }
 .field input, .field textarea, .field select, .spine-edit input { width: 100%; min-height: 50px; padding: 10px 14px; font-weight: 400; background: var(--panel); border: 2px solid var(--edge); border-radius: 11px; }
 .field textarea { resize: vertical; }
 .segments { display: flex; background: color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 12px; padding: 4px; }
+.segments.four { display: grid; grid-template-columns: 1fr 1fr; }
+/* Beside a cover there is no room for three in a row. */
+.detail .segments { flex-direction: column; }
+.detail .segments button { flex: none; }
 .segments button { flex: 1; min-height: 44px; padding: 0 8px; border-radius: 9px; color: var(--soft); font-size: 16px; }
 .segments button[aria-pressed='true'] { background: var(--panel); color: var(--ink); font-weight: 650; box-shadow: 0 1px 3px #0003; }
 .sort { display: flex; align-items: center; gap: 4px; color: var(--soft); font-size: 15px; }
@@ -143,7 +147,7 @@ progress { width: 100%; height: 8px; accent-color: var(--green); }
 .verdict p { margin-top: 4px; }
 .verdict .icon { width: 44px; height: 44px; stroke-width: 3; }
 .verdict.owned { background: var(--green); border-color: var(--green); color: var(--on-green); }
-.verdict.wanted { border-color: var(--amber); }
+.verdict.wanted, .verdict.read { border-color: var(--amber); }
 .verdict.absent { border-color: var(--ink); }
 .spines { display: grid; gap: 14px; }
 .spine { display: flex; gap: 14px; align-items: center; }
@@ -186,7 +190,7 @@ div.stick { --under: calc(24px + env(safe-area-inset-bottom)); bottom: calc(-1 *
 .verdict > div { min-width: 0; }
 .heading .icon { stroke-width: 3.5; }
 .question { padding: 4px 20px 12px; }
-.badge.wanted { max-width: 104px; }
+.badge.wanted, .badge.read { max-width: 104px; }
 .segments button[aria-pressed='true'] { outline: 2px solid var(--edge); outline-offset: -2px; }
 .segments button[aria-pressed='true']:focus-visible { outline: 3px solid var(--green); }
 .tag { flex: none; color: var(--soft); font-size: 14px; }

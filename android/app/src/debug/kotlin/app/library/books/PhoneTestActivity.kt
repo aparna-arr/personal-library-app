@@ -25,6 +25,8 @@ class PhoneTestActivity : ComponentActivity() {
         button("Photo") { phone.choose(images = true, camera = false) { show("photo", it) } }
         button("Camera") { phone.choose(images = true, camera = true) { show("camera", it) } }
         button("Save") { phone.saveCsv("my-library-test.csv", "\uFEFFTitle,Author\r\nÉmile,Zola\r\n") }
+        val backups = Backups(applicationContext)
+        button("Automatic backup") { log("backup ${backups.save("Title,Author\r\nÉmile,Zola\r\n")} last=${backups.last()}") }
         setContentView(list)
     }
 

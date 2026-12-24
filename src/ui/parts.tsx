@@ -97,6 +97,7 @@ export function StatusPicker({ value, onChange }: { value: Status; onChange: (s:
     <div class="segments" role="group" aria-label="Status">
       <button aria-pressed={value === 'owned'} onClick={() => onChange('owned')}>I own it</button>
       <button aria-pressed={value === 'wanted'} onClick={() => onChange('wanted')}>Want to read</button>
+      <button aria-pressed={value === 'read'} onClick={() => onChange('read')}>Read, not owned</button>
     </div>
   );
 }

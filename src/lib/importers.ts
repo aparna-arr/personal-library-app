@@ -3,7 +3,7 @@ import { readWorkbook, type SheetRows } from './spreadsheet';
 import { readXls, XlsError } from './xls';
 import { booksFromCalibreCatalog, booksFromCalibreDb, isCalibreCatalog } from './calibre';
 import Papa from 'papaparse';
-import { toIsbn13, toTimestamp, words, looksLikeName } from './text';
+import { toIsbn13, toTimestamp, undate, words, looksLikeName } from './text';
 import type { Book, NewBook, Status } from './types';
 
 export type Source = 'goodreads' | 'storygraph' | 'library' | 'calibre' | 'table' | 'text';
@@ -99,7 +99,7 @@ function readRows(rows: Table, columns: { title: number[]; author: number[]; isb
     return {
       row,
       book: {
-        title: first(row, columns.title).replace(/\s+/g, ' '),
+        title: plain ? first(row, columns.title).replace(/\s+/g, ' ') : undate(first(row, columns.title).replace(/\s+/g, ' ')),
         author: plain ? author.replace(/\s+/g, ' ') : tidyAuthor(author),
         ...(isbn && { isbn }),
         ...(toYear(first(row, columns.year)) !== undefined && { year: toYear(first(row, columns.year)) }),
@@ -147,7 +147,7 @@ function rejoin(row: string[], width: number, title: number, delimiter: string):
   return cells;
 }
 
-const OWNED_SHELF = /^(i-)?own(ed)?(-|$)/i;
+const OWNED_SHELF = /^(i-)?own(ed)?(-|$)|^(my|home|personal)-(library|shelf|shelves|books|bookcase)$/i;
 const SHELF_NAMES: Record<string, string> = {
   read: 'Read',
   'to-read': 'Want to read',
@@ -200,7 +200,7 @@ export function draftFromSheets(sheets: SheetRows[]): ImportDraft {
       drafts.flatMap(({ name, hidden, draft }) => {
         const groups = draft.groups.map((g): ShelfGroup => ({
           name: `${hidden ? 'Hidden sheet: ' : lists.some((s) => s.name === name) ? '' : 'Sheet that may not list books: '}${name}${g.name === 'All books' ? '' : `: ${g.name}`}`,
-          status: hidden || !lists.some((s) => s.name === name) ? 'skip' : /wish|want|to.?(read|buy)|tbr/i.test(name) && g.name === 'All books' ? 'wanted' : g.status,
+          status: hidden || !lists.some((s) => s.name === name) ? 'skip' : g.name !== 'All books' ? g.status : /wish|want|to.?(read|buy)|tbr/i.test(name) ? 'wanted' : /^(books? )?(i( have|'ve)? )?(read|finished)\b/i.test(name.trim()) ? 'read' : g.status,
           books: g.books.filter((b) => !seen.find(b)),
         }));
         for (const g of groups) if (g.status !== 'skip') g.books.forEach((b) => seen.add(b));
@@ -245,23 +245,25 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   }
   if (has('title') && has('read status')) {
     const owns = (row: string[]) => /^(yes|true|1)$/i.test(row[at('owned')]?.trim() ?? '');
-    const draft = shelved('storygraph', rows, columns, true, (row) => ({ shelf: row[at('read status')]?.trim() || 'read', owned: owns(row) }));
-    // "No" is what StoryGraph writes for everyone who never used this mark, so it only counts when some books say "Yes".
-    if (!rows.slice(1).some(owns)) return draft;
-    return { ...draft, groups: draft.groups.map((g) => (g.status === 'owned' && g.name !== 'Marked as owned' ? { ...g, name: `${g.name}, not marked as owned`, status: 'skip' as const } : g)) };
+    return shelved('storygraph', rows, columns, true, (row) => ({ shelf: row[at('read status')]?.trim() || 'read', owned: owns(row) }));
   }
   if (has('title') && has('author') && has('library status')) {
     // A backup guards cells that Excel would take for a formula.
     const plain = rows.slice(1).map((r) => r.map((c) => c.replace(/^'(?='*[=+\-@])/, '')));
     const { good, unreadable } = split(readRows(plain, columns, true));
     for (const r of good) Object.assign(r.book, readDetails(r.row[at('app details')]));
-    const isWanted = (r: { row: string[] }) => /want/i.test(r.row[at('library status')] ?? '');
+    const status = (r: { row: string[] }): Status => {
+      const cell = r.row[at('library status')] ?? '';
+      return /want/i.test(cell) ? 'wanted' : /read/i.test(cell) ? 'read' : 'owned';
+    };
+    const of = (s: Status) => good.filter((r) => status(r) === s).map((r) => r.book);
     return {
       source: 'library',
       unreadable,
       groups: nonEmpty([
-        { name: 'Owned', status: 'owned', books: good.filter((r) => !isWanted(r)).map((r) => r.book) },
-        { name: 'Want to read', status: 'wanted', books: good.filter(isWanted).map((r) => r.book) },
+        { name: 'Owned', status: 'owned', books: of('owned') },
+        { name: 'Want to read', status: 'wanted', books: of('wanted') },
+        { name: 'Read, not owned', status: 'read', books: of('read') },
       ]),
     };
   }
@@ -315,8 +317,11 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
   const state = (r: ReadRow) => (statusColumn === undefined ? '' : (r.row[statusColumn] ?? ''));
   const isGone = (r: ReadRow) => /\b(sold|gave|given|donated|discarded|lost|returned|borrowed|verkauft|verschenkt)\b/i.test(state(r));
   const isWanted = (r: ReadRow) => !isGone(r) && (ownedColumn === undefined || !isOwned(r)) && ((wantedColumn !== undefined && (saysYes(r.row[wantedColumn]) || /^(wish|want|to.?(buy|get|read))/i.test(r.row[wantedColumn]!.trim()))) || /\b(wish\w*|want\w*|to.?(read|buy|get)|tbr|not owned|unowned|do not own|don'?t own|need|wunsch\w*|nicht vorhanden)\b/i.test(state(r)));
-  const kept = good.filter((r) => !isGone(r) && !isWanted(r));
   const books = (list: ReadRow[]) => list.map((r) => r.book);
+  // Having read a book does not mean owning it.
+  const isRead = (r: ReadRow) => !isGone(r) && !isWanted(r) && (ownedColumn === undefined || !isOwned(r)) && /^\W*(read|finished|completed?|done|(currently )?reading|did not finish|dnf|abandoned|gelesen|lu|leído)\W*$/i.test(state(r));
+  const read = books(good.filter(isRead));
+  const kept = good.filter((r) => !isGone(r) && !isWanted(r) && !isRead(r));
   const others = books(kept.filter((r) => !isOwned(r)));
   const wanted = books(good.filter(isWanted));
   const gone = books(good.filter(isGone));
@@ -324,9 +329,10 @@ export function draftFromTable(rows: Table, choice?: { titleColumn: number; auth
     source: 'table',
     unreadable,
     groups: nonEmpty([
-      { name: others.length || wanted.length || gone.length ? 'Owned' : 'All books', status: 'owned', books: books(kept.filter(isOwned)) },
+      { name: others.length || wanted.length || gone.length || read.length ? 'Owned' : 'All books', status: 'owned', books: books(kept.filter(isOwned)) },
       { name: 'Not marked as owned', status: 'wanted', books: others },
       { name: 'Marked as wanted', status: 'wanted', books: wanted },
+      { name: 'Marked as read', status: 'read', books: read },
       { name: 'Marked as sold or gone', status: 'skip', books: gone },
       // Left out unless the person says otherwise, but always shown.
       { name: 'Rows that may not be books', status: 'skip', books: books(notBooks) },
@@ -406,6 +412,7 @@ export function nameVolumes(list: { title: string; series: string; volume: strin
   });
 }
 
+const HEADING_WORDS = /\b(books|fiction|non.?fiction|shelf|shelves|bookcase|box|room|attic|bedroom|series|section|collection|authors?|novels|paperbacks?|hardbacks?|hardcovers?|e.?books?|audiobooks?|misc)\b/i;
 const HEADING = /^(\p{L}|.*:|(my |the )?(adult |ya |young adult |children'?s |classic |modern |historical |contemporary )?(fiction|non.?fiction|novels?|poetry|poems|drama|plays|history|biograph(y|ies)|memoirs?|fantasy|sci.?fi|science( fiction)?|crime|mystery|mysteries|thrillers?|horror|romance|classics|comics|graphic novels|manga|cooking|cookbooks?|travel|art|philosophy|religion|psychology|self.?help|business|reference|children'?s books|kids|young adult|ya|humou?r|essays|short stories|other|misc(ellaneous)?|(living |bed)room|office|shelf \w+|box \w+)( books)?)$/iu;
 
 /** Separates books from what else people keep in a list: section headings, totals and repeated column names. */
@@ -437,11 +444,9 @@ function sortOut(read: ReadRow[], header: string[], titleColumn: number, authorC
   const isTotal = (r: ReadRow) =>
     (/^(grand |sub ?)?totals?$/i.test(r.book.author) && !/\p{L}/u.test(r.book.title)) ||
     (    /^((grand |sub ?)?totals?|count|(number|count) of books)\b[^a-z]*(books?|titles?)?[^a-z]*$/i.test(r.book.title) && !/\p{L}/u.test(r.book.author));
-  // Where nearly every row has an author, a line such as "FICTION" or "Poetry" is a heading. Any other line is a book without an author.
+  // A line such as "FICTION", "Poetry" or "BOOKS IN THE ATTIC" is a heading. Any other line, such as "MAUS", is a book without an author.
   const alone = good.filter((r) => !r.book.author && filledCells(r.row) === 1);
-  const loud = (r: ReadRow) => /\p{Lu}{4}/u.test(r.book.title) && r.book.title === r.book.title.toUpperCase();
-  const shouted = good.filter(loud).length < good.length * 0.5 ? alone.filter(loud) : [];
-  const headings = new Set(authorColumn < 0 ? [] : [...shouted, ...alone.filter((r) => HEADING.test(r.book.title.trim()))]);
+  const headings = new Set(authorColumn < 0 ? [] : alone.filter((r) => HEADING.test(r.book.title.trim()) || (r.book.title === r.book.title.toUpperCase() && HEADING_WORDS.test(r.book.title))));
   const isBook = (r: ReadRow) => !isTotal(r) && !headings.has(r);
   return { good: good.filter(isBook), notBooks: good.filter((r) => !isBook(r)), unreadable: unreadable + unused };
 }
@@ -465,7 +470,7 @@ function shelved(
     }
     let group = shelves.get(shelf);
     if (!group) {
-      group = { name: shelfName(shelf), status: OWNED_SHELF.test(shelf) ? 'owned' : /^to-read$|\b(wish\w*|want|to-?buy|to-?get|tbr)\b/i.test(shelf) ? 'wanted' : /^(sold|(gave|given)-away|donated|borrowed|(from-)?(the-)?library(-books?|-loans?)?|unowned|not-owned)$/i.test(shelf) ? 'skip' : 'owned', books: [] };
+      group = { name: shelfName(shelf), status: OWNED_SHELF.test(shelf) ? 'owned' : /^to-read$|\b(wish\w*|want|to-?buy|to-?get|tbr)\b/i.test(shelf) ? 'wanted' : /^(sold|(gave|given)-away|donated|borrowed|(from-)?(the-)?library(-books?|-loans?)?|unowned|not-owned)$/i.test(shelf) ? 'skip' : 'read', books: [] };
       shelves.set(shelf, group);
     }
     group.books.push(book);
@@ -654,6 +659,6 @@ export function toCsv(books: Partial<Book>[]): string {
   const guard = (s: string) => (/^'*[=+\-@\t\r]/.test(s) ? `'${s}` : s);
   return Papa.unparse({
     fields: ['Title', 'Author', 'ISBN13', 'Year', 'Library Status', 'Date Added', 'Additional Authors', 'App Details'],
-    data: books.map((b) => [guard(b.title ?? ''), guard(b.author ?? ''), b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : 'Want to read', b.addedAt ?? '', guard(b.also ?? ''), details(b)]),
+    data: books.map((b) => [guard(b.title ?? ''), guard(b.author ?? ''), b.isbn ?? '', b.year ?? '', b.status === 'owned' ? 'Owned' : b.status === 'read' ? 'Read, not owned' : 'Want to read', b.addedAt ?? '', guard(b.also ?? ''), details(b)]),
   });
 }

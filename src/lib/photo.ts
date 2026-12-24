@@ -67,10 +67,11 @@ async function readBarcode(photo: Photo): Promise<string | undefined> {
   }
 }
 
-/** With a poor signal, reading the cover is quicker than waiting for the barcode. */
+/** With a poor signal, start reading the cover while the barcode is still being looked up. */
+const BARCODE_HEAD_START = 2000;
 const BARCODE_LIMIT = 9000;
 /** Someone in a shop would rather hear "not sure" than wait any longer. */
-const LOOKUP_LIMIT = 15_000;
+const LOOKUP_LIMIT = 10_000;
 
 /** Stops with `signal` or after some time. */
 function limited(signal: AbortSignal, ms: number): AbortSignal {
@@ -81,7 +82,7 @@ function limited(signal: AbortSignal, ms: number): AbortSignal {
 }
 
 export type CheckResult =
-  /** The book is in the library, owned or wanted. */
+  /** The book is in the library, though maybe not owned. */
   | { kind: 'match'; book: Book; /** Words on the cover that may belong to another title. */ also?: string }
   /** One of these, but the photo does not settle which. */
   | { kind: 'maybe'; books: Book[]; text: string }
@@ -99,18 +100,46 @@ function notFound(info: BookInfo, library: Book[], finder: DuplicateFinder<Book>
   return !sureOfTitle && byAuthor.length ? { kind: 'maybe', books: byAuthor, text } : { kind: 'absent', book: info, byAuthor };
 }
 
+/** The words on a cover, largest first, because those are usually the title and author. */
+const coverLines = (groups: TextGroup[]) =>
+  withoutTaglines(groups.flatMap((g) => g.lines.map((l) => ({ text: l.text, size: l.box.short })))).sort((a, b) => b.size - a.size);
+
+/** Compares a cover with the library. `clear` is the one book that fits, and `also` names words that it does not explain. */
+function coverMatch(lines: ReturnType<typeof coverLines>, library: Book[]) {
+  const matches = bestPhotoMatches(lines.map((l) => l.text).join(' '), library, 4);
+  const [best, second] = matches;
+  // Never claim a book is owned while large words on the cover are unexplained.
+  const fits = matches.filter((m) => m.score >= SURE && explainsCover(lines, m.shown));
+  const sure = best && fits[0] === best && (!second || best.score - second.score > 0.03 || fits.length === 1) ? best : undefined;
+  return { matches, fits, clear: sure?.book, also: sure && strangeLine(lines, sure.shown) };
+}
+
 /** Works out whether the book in a photo is in the library. */
 export async function checkBook(photo: Photo, library: Book[], onProgress: OcrProgress, signal: AbortSignal): Promise<CheckResult> {
   const finder = new DuplicateFinder(library);
   let offline = false;
   const isbn = await readBarcode(photo);
   signal.throwIfAborted();
+  let reading: Promise<TextGroup[]> | undefined;
+  const readCover = () => (reading ??= readText(photo.pixels, 960, onProgress, signal));
   if (isbn) {
     const direct = finder.find({ title: '', author: '', isbn });
     if (direct) return { kind: 'match', book: direct };
+    onProgress('looking', 0);
+    let early: ReturnType<typeof setTimeout> | undefined;
+    // A cover that is certainly in the library settles it. Otherwise only the barcode can.
+    const cover = new Promise<Book>((settle) => {
+      const read = async () => {
+        const { clear, also } = coverMatch(coverLines(await readCover()), library);
+        if (clear && !also) settle(clear);
+      };
+      // A failure shows where the reading is awaited below.
+      early = setTimeout(() => void read().catch(() => {}), BARCODE_HEAD_START);
+    });
     try {
-      onProgress('looking', 0);
-      const found = await lookupIsbn(isbn, limited(signal, BARCODE_LIMIT));
+      const answer = await Promise.race([cover, lookupIsbn(isbn, limited(signal, BARCODE_LIMIT), (b) => !!finder.find(b))]);
+      if (answer && 'id' in answer) return { kind: 'match', book: answer };
+      const found = answer;
       if (found) {
         const { otherTitles, ownTitle, ...info } = found;
         const other = finder.find(info) ?? otherTitles.map((title) => finder.find({ title, author: info.author })).find(Boolean);
@@ -119,21 +148,17 @@ export async function checkBook(photo: Photo, library: Book[], onProgress: OcrPr
     } catch {
       signal.throwIfAborted();
       offline = true;
+    } finally {
+      clearTimeout(early);
     }
   }
-  const groups = await readText(photo.pixels, 960, onProgress, signal);
+  const groups = await readCover();
   signal.throwIfAborted();
-  // The title and author are usually the largest words in the photo.
-  const lines = withoutTaglines(groups.flatMap((g) => g.lines.map((l) => ({ text: l.text, size: l.box.short })))).sort((a, b) => b.size - a.size);
+  const lines = coverLines(groups);
   const text = lines.map((l) => l.text).join(' ');
   if (!words(text).length) return { kind: 'unknown', text: '', offline };
   const shortText = lines.slice(0, 5).map((l) => l.text).join(' ');
-  const matches = bestPhotoMatches(text, library, 4);
-  const [best, second] = matches;
-  // Never claim a book is owned while large words on the cover are unexplained.
-  const fits = matches.filter((m) => m.score >= SURE && explainsCover(lines, m.book));
-  const clear = best && fits[0] === best && (!second || best.score - second.score > 0.03 || fits.length === 1) ? best.book : undefined;
-  const also = clear && strangeLine(lines, clear);
+  const { matches, fits, clear, also } = coverMatch(lines, library);
   if (clear && !also) return { kind: 'match', book: clear };
   if (fits.length && !clear) return { kind: 'maybe', books: matches.map((m) => m.book), text: shortText };
   try {
@@ -169,6 +194,9 @@ export interface Spine {
   probably?: Book;
 }
 
+/** A book on the shelf that the library lists as wanted or only read can be added as owned. */
+export const inLibrary = (book: Book): Pick<Spine, 'state' | 'book'> => ({ state: book.status === 'owned' ? 'have' : 'found', book });
+
 /** Labels that publishers print on spines. */
 const IMPRINTS = /^(yearling|newbery|scholastic|laurel leaf|penguin|vintage|puffin|picador|harcourt|apple fiction|point|a novel|bestseller)$/;
 
@@ -192,10 +220,10 @@ export async function readShelf(photo: Photo, library: Book[], onProgress: OcrPr
     .map((group, id) => {
       const text = cleanLines(group).join(' ');
       const [best] = bestPhotoMatches(text, library, 1);
-      const fits = best && best.score >= SURE && explainsCover(spineLines(group), best.book, true);
+      const fits = best && best.score >= SURE && explainsCover(spineLines(group), best.shown, true);
       // A publisher's name, or a title over two lines such as "Children / of Dune"? A search can tell.
-      const have = fits && !strangeLine(spineLines(group), best.book);
-      return { id, text, group, image: cropSpine(photo.canvas, group), state: have ? 'have' : 'waiting', ...(have ? { book: best.book } : fits && { probably: best.book }) };
+      const sure = fits && !strangeLine(spineLines(group), best.shown);
+      return { id, text, group, image: cropSpine(photo.canvas, group), state: 'waiting', ...(sure ? inLibrary(best.book) : fits && { probably: best.book }) };
     });
 }
 
@@ -226,7 +254,7 @@ export async function identifySpines(spines: Spine[], library: Book[], onChange:
   const seen = new DuplicateFinder<BookInfo>(spines.flatMap((s) => (s.state === 'found' ? [s.book!] : [])));
   let failures = 0;
   const unsure = (spine: Spine, rest: Partial<Spine> = {}): Spine =>
-    spine.probably ? { ...spine, state: 'have', book: spine.probably } : { ...spine, state: 'unsure', ...rest };
+    spine.probably ? { ...spine, ...inLibrary(spine.probably) } : { ...spine, state: 'unsure', ...rest };
   for (const spine of spines) {
     if (spine.state !== 'waiting') continue;
     // One short word is never enough to be sure of a book, so do not spend a lookup on it.
@@ -246,7 +274,7 @@ export async function identifySpines(spines: Spine[], library: Book[], onChange:
       }
       seen.add(found.book);
       const have = mine.find(found.book);
-      onChange(have ? { ...spine, state: 'have', book: have } : { ...spine, state: 'found', book: found.book });
+      onChange(have ? { ...spine, ...inLibrary(have) } : { ...spine, state: 'found', book: found.book });
     } catch {
       if (signal.aborted) return;
       onChange(unsure(spine, { failed: true }));

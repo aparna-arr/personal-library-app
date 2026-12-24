@@ -1,4 +1,5 @@
-export type Status = 'owned' | 'wanted';
+/** `read` is for books the person has read but not marked as owned, such as library loans. */
+export type Status = 'owned' | 'wanted' | 'read';
 
 export interface BookInfo {
   title: string;
@@ -23,6 +24,8 @@ export interface NewBook extends BookInfo {
   statusChosen?: true;
   /** Always a book of its own, even when it looks like one in the library. */
   separate?: true;
+  /** Takes a book that is in the library as owned out of the owned ones, because it was only read. */
+  notOwned?: true;
   /** What a search for the missing author gave. */
   authorLookup?: AuthorLookup;
 }

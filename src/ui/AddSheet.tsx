@@ -1,8 +1,9 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { draftFromFile, draftFromPaste, draftFromTable, draftFromText, ImportError, type ImportDraft, type ShelfGroup } from '../lib/importers';
 import { DuplicateFinder } from '../lib/match';
 import { lookupIsbn, suggest } from '../lib/openlibrary';
-import { identifySpines, loadPhoto, readShelf, type Spine } from '../lib/photo';
+import { identifySpines, loadPhoto, inLibrary, readShelf, type Spine } from '../lib/photo';
 import { planAdd, type AddOptions, type AddResult } from '../lib/store';
 import type { Book, BookInfo, NewBook, Status } from '../lib/types';
 import { AddChoices, Badge } from './App';
@@ -85,6 +86,9 @@ export function AddSheet(props: Props) {
   );
 }
 
+/** Whether adding a book again under this status changes the one in the library. */
+const canMove = (from: Status, to: Status) => from !== 'owned' && from !== to;
+
 function AddByTitle({ query: initial, books, onAdd, work }: Inner) {
   const [query, setQuery] = useState(initial);
   const [status, setStatus] = useState<Status>('owned');
@@ -137,7 +141,7 @@ function AddByTitle({ query: initial, books, onAdd, work }: Inner) {
   if (manual) {
     const typed = { title: manual.title, author: manual.author };
     const twin = finder.find(typed) ?? finder.findMaybe(typed);
-    const have = twin && !(twin.status === 'wanted' && status === 'owned') ? twin : undefined;
+    const have = twin && !canMove(twin.status, status) ? twin : undefined;
     return (
       <form
         onSubmit={async (e) => {
@@ -189,7 +193,7 @@ function AddByTitle({ query: initial, books, onAdd, work }: Inner) {
           const alike = have ? undefined : finder.findMaybe(b);
           return (
             <li key={b.title + b.author}>
-              {have && !(have.status === 'wanted' && status === 'owned') ? (
+              {have && !canMove(have.status, status) ? (
                 <div class="book still"><Cover book={b} /><BookText book={b} year /><Badge status={have.status} /></div>
               ) : (
                 <button class="book" disabled={state === 'loading'} onClick={() => add({ ...b, status })} aria-label={`Add ${b.title} by ${b.author}`}>
@@ -304,6 +308,33 @@ function BookList({ books, off, tag, onToggle, open }: { books: ShelfGroup['book
   );
 }
 
+/** A list with a tick on each line, shown a part at a time. */
+function Picks<T>({ items, checked, onToggle, text }: { items: T[]; checked: (item: T) => boolean; onToggle: (item: T) => void; text: (item: T) => ComponentChildren }) {
+  const [shown, setShown] = useState(MORE);
+  return (
+    <>
+      <ul class="picks">
+        {items.slice(0, shown).map((item, i) => (
+          <li key={i}>
+            <label>
+              <input type="checkbox" checked={checked(item)} onChange={() => onToggle(item)} />
+              {text(item)}
+            </label>
+          </li>
+        ))}
+      </ul>
+      {items.length > shown && <button class="link" onClick={() => setShown((n) => n + 5 * MORE)}>Show more of {items.length.toLocaleString()}</button>}
+    </>
+  );
+}
+
+const TwoTitles = ({ title, other }: { title: string; other: string }) => (
+  <span class="book-text">
+    <span class="title">{title}</span>
+    <span class="same">{other}</span>
+  </span>
+);
+
 /** Puts something in a set, or takes it out again. */
 const switched = (item: object) => (old: ReadonlySet<object>) => {
   const next = new Set(old);
@@ -338,24 +369,49 @@ function Review({ draft, onDraft: change, onAdd, onClose, books, work }: Inner &
     () => draft.groups.flatMap((g) => (g.status === 'skip' ? [] : g.books.filter((b) => !off.has(b)).map((b) => ({ from: b as object, book: { ...b, status: g.status as Status } as NewBook })))),
     [draft, off],
   );
-  const alike = useMemo(() => {
-    const { matches } = planAdd(books, rows.map((r) => r.book), options);
-    return rows.flatMap((r, i) => (matches[i]?.how === 'maybe' ? [{ ...r, mine: matches[i]!.book }] : []));
-  }, [books, rows, options]);
-  const list = useMemo(() => rows.map((r): NewBook => (apart.has(r.from) ? { ...r.book, separate: true } : r.book)), [rows, apart]);
+  const { alike, twice, onlyRead } = useMemo(() => {
+    const all = draft.groups.flatMap((g) => (g.status === 'skip' ? [] : g.books.map((b) => ({ from: b as object, book: { ...b, status: g.status as Status } as NewBook }))));
+    const { matches, alike: near } = planAdd(books, all.map((r) => r.book), options);
+    // A book that another row says is owned stays owned.
+    const owned = new Set(matches.flatMap((m, i) => (m && all[i]!.book.status === 'owned' ? [m.book.id] : [])));
+    const listed = new Set<string>();
+    return {
+      alike: all.flatMap((r, i) => (matches[i]?.how === 'maybe' ? [{ ...r, mine: matches[i]!.book }] : [])),
+      twice: all.flatMap((r, i) => (near[i] ? [{ ...r, other: near[i]! }] : [])),
+      onlyRead: options.backup ? [] : all.flatMap((r, i) => {
+        const m = matches[i];
+        if (r.book.status !== 'read' || m?.how !== 'same' || m.book.status !== 'owned' || owned.has(m.book.id) || listed.has(m.book.id)) return [];
+        listed.add(m.book.id);
+        return [{ ...r, mine: m.book }];
+      }),
+    };
+  }, [books, draft, options]);
+  /** Owned books to move to "Read, not owned". A book that came from an earlier import of this file is ticked to begin with. */
+  const [moves, setMoves] = useState<ReadonlyMap<object, boolean>>(new Map());
+  const moving = (o: (typeof onlyRead)[number]) => moves.get(o.from) ?? (!!o.book.addedAt && o.book.addedAt === o.mine.addedAt && !o.mine.calibre && !o.mine.statusChosen);
+  const moveAll = (on: boolean) => {
+    touched.current = true;
+    setMoves(new Map(onlyRead.map((o) => [o.from, on])));
+  };
+  const leaving = useMemo(() => new Set(onlyRead.filter(moving).map((o) => o.from)), [onlyRead, moves]);
+  const list = useMemo(
+    () => rows.map((r): NewBook => (apart.has(r.from) ? { ...r.book, separate: true } : leaving.has(r.from) ? { ...r.book, notOwned: true } : r.book)),
+    [rows, apart, leaving],
+  );
   // Work out what will really change, so the numbers here are the numbers the person ends up with.
   const plan = useMemo(() => planAdd(books, list, options), [books, list, options]);
   const added = plan.added.length + plan.promoted.length;
   const tags = useMemo(() => {
     const bought = new Set(plan.promoted.map((b) => b.id));
+    const demoted = new Set(plan.demoted.map((b) => b.id));
     return new Map(
-      plan.matches.flatMap((m, i): [object, string][] => (m ? [[rows[i]!.from, m.how === 'repeat' ? 'Repeated' : m.how === 'maybe' ? 'See above' : bought.has(m.book.id) ? 'Was wanted' : 'Already added']] : [])),
+      plan.matches.flatMap((m, i): [object, string][] => (m ? [[rows[i]!.from, m.how === 'repeat' ? 'Repeated' : m.how === 'maybe' ? 'See above' : bought.has(m.book.id) ? 'Now owned' : demoted.has(m.book.id) ? 'See above' : 'Already added']] : [])),
     );
   }, [plan, rows]);
   const count = (tag: string) => [...tags.values()].filter((t) => t === tag).length;
-  const have = count('Already added');
+  const have = count('Already added') + plan.demoted.length;
   const repeated = count('Repeated');
-  const kept = plan.matches.filter((m, i) => m?.how === 'same' && m.book.status === 'wanted' && m.book.statusChosen && list[i]!.status === 'owned').length;
+  const kept = plan.matches.filter((m, i) => m?.how === 'same' && m.book.status !== 'owned' && m.book.statusChosen && list[i]!.status === 'owned').length;
   const noAuthor = plan.added.filter((b) => !b.author && !b.isbn).length;
   // Importing from Calibre again is an update, so say what it will change.
   const isUpdate = draft.source === 'calibre' && books.some((b) => b.calibre);
@@ -397,7 +453,7 @@ function Review({ draft, onDraft: change, onAdd, onClose, books, work }: Inner &
         {gone > 0 && ` ${plural(gone, 'book')} from an earlier import ${gone === 1 ? 'is' : 'are'} not in this file and will stay in your library.`}
         {!isUpdate && have > 0 && ` ${have.toLocaleString()} already in your library, so ${have === 1 ? 'it' : 'they'} will not be added twice.`}
         {!isUpdate && repeated > 0 && ` ${plural(repeated, 'row')} ${repeated === 1 ? 'repeats' : 'repeat'} another book in the file and will be added once.`}
-        {kept > 0 && ` ${plural(kept, 'book')} that you moved to Want to read ${kept === 1 ? 'stays' : 'stay'} there.`}
+        {kept > 0 && ` ${plural(kept, 'book')} that you marked as not owned ${kept === 1 ? 'stays' : 'stay'} that way.`}
         {noAuthor > 0 && ` ${plural(noAuthor, 'book')} ${noAuthor === 1 ? 'has' : 'have'} no author. The app will look for ${noAuthor === 1 ? 'it' : 'them'} after you add ${noAuthor === 1 ? 'it' : 'them'}, and you can check what it finds.`}
         {draft.unreadable > 0 && ` ${plural(draft.unreadable, 'row')} had no title and will be left out.`}
       </p>
@@ -430,39 +486,55 @@ function Review({ draft, onDraft: change, onAdd, onClose, books, work }: Inner &
           Swap title and author
         </button>
       )}
-      {draft.source === 'goodreads' && <p class="hint">Goodreads lists the books you have read, also borrowed ones. For each group below, say whether you own them.</p>}
+      {draft.source !== 'library' && draft.groups.some((g) => g.status === 'read') && <p class="hint">Books you have read are not counted as owned, because they may have been borrowed. If you own a whole group, choose “I own these”.</p>}
+      {onlyRead.length > 0 && (
+        <section class="group">
+          <h3>Do you own these? <span>{onlyRead.length.toLocaleString()}</span></h3>
+          <p class="hint">Your library says you own these, but this file only says you have read them. Ticked books move to “Read, not owned”. Books you do own should have no tick.</p>
+          <div class="row">
+            <button class="link" onClick={() => moveAll(true)}>Tick all</button>
+            <button class="link" onClick={() => moveAll(false)}>Tick none</button>
+          </div>
+          <Picks
+            items={onlyRead}
+            checked={(o) => leaving.has(o.from)}
+            onToggle={(o) => {
+              touched.current = true;
+              setMoves((old) => new Map(old).set(o.from, !leaving.has(o.from)));
+            }}
+            text={(o) => <BookText book={o.mine} />}
+          />
+        </section>
+      )}
       {alike.length > 0 && (
         <section class="group">
           <h3>You may have these already <span>{alike.length.toLocaleString()}</span></h3>
           <p class="hint">The titles are nearly the same as a book in your library. Tick any that are a different book.</p>
-          <ul class="picks">
-            {alike.map(({ from, book, mine }, i) => (
-              <li key={i}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={apart.has(from)}
-                    onChange={() => {
-                      touched.current = true;
-                      setApart(switched(from));
-                    }}
-                  />
-                  <span class="book-text">
-                    <span class="title">{book.title}</span>
-                    <span class="same">You have: {mine.title}</span>
-                  </span>
-                </label>
-              </li>
-            ))}
-          </ul>
+          <Picks
+            items={alike}
+            checked={(o) => apart.has(o.from)}
+            onToggle={(o) => {
+              touched.current = true;
+              setApart(switched(o.from));
+            }}
+            text={({ book, mine }) => <TwoTitles title={book.title} other={`You have: ${mine.title}`} />}
+          />
+        </section>
+      )}
+      {twice.length > 0 && (
+        <section class="group">
+          <h3>Is this the same book twice? <span>{twice.length.toLocaleString()}</span></h3>
+          <p class="hint">These titles are nearly the same as another one in the file. Remove the tick to leave a book out.</p>
+          <Picks items={twice} checked={(o) => !off.has(o.from)} onToggle={(o) => toggle(o.from)} text={({ book, other }) => <TwoTitles title={book.title} other={`Also in the file: ${other.title}`} />} />
         </section>
       )}
       {draft.groups.map((g) => (
         <section class="group" key={g.name}>
           <h3>{g.name} <span>{g.books.length.toLocaleString()}</span></h3>
-          <div class="segments" role="group" aria-label={`Add ${g.name} as`}>
+          <div class="segments four" role="group" aria-label={`Add ${g.name} as`}>
             <button aria-pressed={g.status === 'owned'} onClick={() => setStatus(g, 'owned')}>I own these</button>
             <button aria-pressed={g.status === 'wanted'} onClick={() => setStatus(g, 'wanted')}>Want to read</button>
+            <button aria-pressed={g.status === 'read'} onClick={() => setStatus(g, 'read')}>Read, not owned</button>
             <button aria-pressed={g.status === 'skip'} onClick={() => setStatus(g, 'skip')}>Leave out</button>
           </div>
           <BookList books={g.books} off={off} tag={(b) => tags.get(b) ?? ''} onToggle={g.status === 'skip' ? undefined : toggle} open={draft.groups.length === 1} />
@@ -470,7 +542,7 @@ function Review({ draft, onDraft: change, onAdd, onClose, books, work }: Inner &
       ))}
       <div class="stick">
         <button class="primary wide" disabled={!list.length} onClick={finish}>
-          {isUpdate ? 'Update library' : added || !list.length ? `Add ${plural(added, 'book')}` : plan.linked.length ? 'Fill in missing details' : 'Nothing new to add'}
+          {isUpdate || plan.demoted.length || (!added && plan.updated.length) ? 'Update library' : added || !list.length ? `Add ${plural(added, 'book')}` : plan.linked.length ? 'Fill in missing details' : 'Nothing new to add'}
         </button>
       </div>
     </>
@@ -512,7 +584,7 @@ function AddShelf({ books, photo: first, onAdd, onClose, work }: Inner) {
       await identifySpines(list, books, (s) => setSpines((all) => all?.map((x) => (x.id === s.id ? s : x))), signal);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      setSpines((all) => all?.map((s) => (s.state !== 'waiting' ? s : s.probably ? { ...s, state: 'have', book: s.probably } : { ...s, state: 'unsure', failed: true })));
+      setSpines((all) => all?.map((s) => (s.state !== 'waiting' ? s : s.probably ? { ...s, ...inLibrary(s.probably) } : { ...s, state: 'unsure', failed: true })));
     }
   };
 

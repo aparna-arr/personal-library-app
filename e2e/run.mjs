@@ -38,12 +38,12 @@ await context.route('https://openlibrary.org/**', (r) => {
   return r.fulfill({ json: { docs }, headers: { 'access-control-allow-origin': '*' } });
 });
 
-const GOODREADS = `Book Id,Title,Author,Additional Authors,ISBN,ISBN13,Year Published,Original Publication Year,Exclusive Shelf,Owned Copies
-1,"Dune (Dune, #1)",Frank Herbert,,"=""0441013597""","=""9780441013593""",2005,1965,read,0
-2,The Left Hand of Darkness,Ursula K. Le Guin,,,,,1969,read,1
-3,Beloved,Toni Morrison,,,,,1987,to-read,0
-4,Island of the Blue Dolphins,Scott O'Dell,,,,,1960,read,0
-5,Les Misérables,Victor Hugo,,,,,1862,read,0`;
+const GOODREADS = `Book Id,Title,Author,Additional Authors,ISBN,ISBN13,Year Published,Original Publication Year,Exclusive Shelf,Owned Copies,Date Added
+1,"Dune (Dune, #1)",Frank Herbert,,"=""0441013597""","=""9780441013593""",2005,1965,read,0,2020/01/01
+2,The Left Hand of Darkness,Ursula K. Le Guin,,,,,1969,read,1,2020/01/02
+3,Beloved,Toni Morrison,,,,,1987,to-read,0,2020/01/03
+4,Island of the Blue Dolphins,Scott O'Dell,,,,,1960,read,0,2020/01/04
+5,Les Misérables,Victor Hugo,,,,,1862,read,0,2020/01/05`;
 
 const step = async (name, run) => {
   const start = Date.now();
@@ -64,17 +64,45 @@ await step('empty library offers ways to start', async () => {
   await fits('empty');
   await shot('1-empty');
 });
-await step('imports a Goodreads file, keeping wanted books apart', async () => {
-  await button('Import a file').click();
+const goodreads = async () => {
   await page.locator('dialog input[type=file]').setInputFiles({ name: 'goodreads_library_export.csv', mimeType: 'text/csv', buffer: Buffer.from(GOODREADS) });
   await page.getByText('Goodreads export with 5 books').waitFor();
+};
+const goodreadsAgain = async () => {
+  await button('Add books').click();
+  await button(/Import a file/).click();
+  await goodreads();
+};
+await step('imports a Goodreads file, where read does not mean owned', async () => {
+  await button('Import a file').click();
+  await goodreads();
   await shot('2-import');
   await button('Add 5 books').click();
   await page.getByText('Added 5 books').waitFor();
-  await button('Owned 4').waitFor();
+  await button(/^Owned 1/).waitFor();
   await button('Want to read 1').waitFor();
+  await button('Read, not owned 3').click();
+  await page.locator('main .book', { hasText: 'Dune' }).waitFor();
   await fits('library');
   await shot('3-library');
+  await button(/^Owned 1/).click();
+});
+await step('corrects books that were owned only because they were read', async () => {
+  await goodreadsAgain();
+  await page.getByRole('group', { name: 'Add Read as' }).getByRole('button', { name: 'I own these' }).click();
+  await button('Add 3 books').click();
+  await button(/^Owned 4/).waitFor();
+  await goodreadsAgain();
+  await page.getByText('Do you own these?').waitFor();
+  assert.equal(await page.locator('dialog .group').first().locator('input:checked').count(), 3);
+  await fits('correction');
+  await shot('3b-correction');
+  await page.getByRole('checkbox', { name: /Les Misérables/ }).first().uncheck();
+  await button('Update library').click();
+  await page.getByText('Moved 2 books to Read, not owned').waitFor();
+  await button(/^Owned 2/).waitFor();
+  await button('Undo').click();
+  await button(/^Owned 4/).waitFor();
 });
 const search = page.getByLabel('Search your library by title or author');
 await step('search answers owned, wanted and absent', async () => {
@@ -148,7 +176,7 @@ await step('edits, removes and restores a book', async () => {
 });
 await step('keeps the library after a reload and saves a backup', async () => {
   await page.reload();
-  await button('Owned 5').waitFor();
+  await button(/^Owned 5/).waitFor();
   await button('Backup and settings').click();
   await shot('8-settings');
   const [file] = await Promise.all([page.waitForEvent('download'), button('Save a backup of 6 books').click()]);
@@ -199,10 +227,10 @@ await step('imports an Excel file with a heading, an owned column and a second s
   await button('Add 3 books').waitFor();
   await shot('12-excel');
   await button('Add 3 books').click();
-  await button('Owned 6').waitFor();
+  await button(/^Owned 6/).waitFor();
   await button('Want to read 3').waitFor();
   await button('Undo').click();
-  await button('Owned 5').waitFor();
+  await button(/^Owned 5/).waitFor();
 });
 /** A small metadata.db with the tables of Calibre that the app reads. */
 const calibre = async (books) => {
@@ -229,14 +257,14 @@ await step('imports a Calibre library, then updates from it', async () => {
   await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred', 'Octavia E. Butler']]);
   await page.getByText('1 already in your library').waitFor();
   await button('Add 1 book').click();
-  await button('Owned 6').waitFor();
+  await button(/^Owned 6/).waitFor();
   await open([['The Left Hand of Darkness', 'Ursula K. Le Guin'], ['Kindred: A Novel', 'Octavia E. Butler'], ['Walden', 'Henry David Thoreau']]);
   await page.getByText('1 new book, 1 changed in Calibre').waitFor();
   await fits('calibre');
   await shot('13-calibre');
   await button('Update library').click();
   await page.getByText('Added 1 book, updated 1').waitFor();
-  await button('Owned 7').waitFor();
+  await button(/^Owned 7/).waitFor();
   await search.fill('kindred');
   await page.getByText('Kindred: A Novel').first().waitFor();
   await search.fill('');
@@ -319,7 +347,7 @@ await step('works with no connection once loaded', async () => {
   await server.close();
   await context.setOffline(true);
   await page.reload();
-  await button('Owned 9').waitFor();
+  await button(/^Owned 9/).waitFor();
   await camera.setInputFiles(await cover('Island of the Blue Dolphins', "Scott O'Dell"));
   await page.getByText('You own this').waitFor({ timeout: 60_000 });
   await context.setOffline(false);

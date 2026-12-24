@@ -29,9 +29,8 @@ export function BookSheet({ book, onSave, onRemove, onClose, guard }: { guard: {
         <Cover book={book} large />
         <div>
           <StatusPicker value={book.status} onChange={(status) => {
-              const { statusChosen: _, ...rest } = book;
               // An import would otherwise turn a borrowed book back into an owned one.
-              if (status !== book.status) void onSave({ ...rest, status, ...(status === 'wanted' && { statusChosen: true as const }) });
+              if (status !== book.status) void onSave({ ...book, status, statusChosen: true });
             }} />
           {book.year && <p>{book.calibre ? 'Published' : 'First published'} in {book.year}</p>}
           {book.isbn && <p>ISBN {book.isbn}</p>}
