@@ -45,4 +45,4 @@ npm run e2e      # drive the built app in a browser (first: npx playwright insta
 | `src/ui` | Screens |
 | `public/ocr` | The models, with their Apache-2.0 license |
 
-Every push to `main` is tested and published to GitHub Pages by `.github/workflows/site.yml`.
+Run the tests by hand before each push: `npm test`, then `npm run build` and `npm run e2e`.
