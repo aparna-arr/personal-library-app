@@ -63,4 +63,4 @@ Android installs an update over the old app only when both are signed with the s
 
 An emulator without hardware acceleration cannot show the web page. The camera, file picker and "save as" parts can still be tried there with a debug build: `adb shell am start -n app.library.books/.PhoneTestActivity`, with the results in `adb logcat -s PhoneTest`.
 
-Every push to `main` is tested by `.github/workflows/test.yml`.
+Run the tests by hand before each push: `npm test`, then `npm run build` and `npm run e2e`.
